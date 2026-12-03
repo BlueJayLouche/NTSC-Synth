@@ -16,6 +16,18 @@ The entire waveform is simulated in a modular patchbay environment.
 
 ![NTSC Synth's patchbay and the receiver's picture](docs/images/screenshot.png)
 
+## Developer's preamble:
+
+Hi, this paragraph is me, Statpow; not Claude output. I would like to warn you, the user, that this entire project is AI output. It's a tool/toy I made for my own self and it got so great and so fun that I am deciding to share it with you for you to do with it whatever you so please. but with this I must warn you: Run it at your own risk. Do not run other user's patches if you do not know them on a friendly personal basis. this software might have vulnerabilities or simply endanger your system. I take no responsibility in this I just do not have the time, effort or knowledge to skim its hundreds of thousands lines of codes and comments. Claude is AI and makes mistakes.
+
+I would also like to remind you that this is unlicensed. AKA "Do whatever the fuck you want with this" You can make your own branch, take full credit for it I really don't care. Just keep in mind that any 3rd party software in this project such as FFMPEG is still under their own license.
+
+Any questions, feature request or whatever you wanna tell me? Reach me on discord: thisusersucksss
+
+(I can be rude but I usually reply fast, don't be intimidated I am just a very impatient person)
+
+Happy synthesising!
+
 ## Pictures
 
 Each picture is the receiver's output, rebuilt from the simulated waveform.

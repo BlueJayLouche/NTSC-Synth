@@ -1,0 +1,114 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Phosphor physics per volume: adds up this frame's excitation and lets stored
+// energy decay. Mode 1 runs the mask heat grid instead.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+void main() {
+    if (pc.mode == 1u) {
+        // Thermal grid of the mask: heating from the beam, spreading, cooling.
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= HEAT_W * HEAT_H) return;
+        float dt = g.frame.x;
+        // Lateral spread is slow compared with a frame, so a simple blur in place is fine.
+        int x = int(i % HEAT_W), y = int(i / HEAT_W);
+        float l = heat[y * HEAT_W + max(x - 1, 0)], r = heat[y * HEAT_W + min(x + 1, HEAT_W - 1)];
+        float d = heat[max(y - 1, 0) * HEAT_W + x], u = heat[min(y + 1, HEAT_H - 1) * HEAT_W + x];
+        float h = heat[i];
+        float add = float(atomicExchange(heat_dep[i], 0u)) / 256.0;
+        // Units: dome height in metres for a sustained hot spot.
+        const float tau = 8.0, spread = 0.15;
+        h += (0.25 * (l + r + d + u) - h) * min(spread * dt * 60.0 * 0.05, 1.0);
+        // A full white field settles near a 30 um dome.
+        h += add * 4.0e-10 - h * dt / tau;
+        heat[i] = h;
+        return;
+    }
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(dots.length())) return;
+    uint c = dots[i].color;
+    vec4 dc = c == 0u ? g.decay_r : (c == 1u ? g.decay_g : g.decay_b);
+    float dt = g.frame.x;
+    float x1 = exp(-dt / dc.x), x2 = exp(-dt / dc.y);
+    uint b = i * 4u;
+    float dep = float(atomicExchange(landed[b], 0u)) / DEP_FIX;
+    float d1 = float(atomicExchange(landed[b + 1u], 0u)) / DEP_FIX;
+    float d2 = float(atomicExchange(landed[b + 2u], 0u)) / DEP_FIX;
+    float d3 = float(atomicExchange(landed[b + 3u], 0u)) / DEP_FIX;
+    // (v0.8.165) h3: the light held in the eye as a rate — what it holds ÷ its time constant
+    float s1 = dot_state[b + 1u], s2 = dot_state[b + 2u], h3 = dot_state[b + 3u];
+    // The lit part of the cell follows the light: what is still glowing keeps its place
+    // and the new charge adds its own.
+    if (g.feat2.y > 0.5) {
+        uint a = i * 13u;
+        uint wn = atomicExchange(dot_acc[a], 0u);
+        if (wn > 0u) {
+            vec4 now = vec4(float(atomicExchange(dot_acc[a + 1u], 0u)), float(atomicExchange(dot_acc[a + 2u], 0u)),
+                            float(atomicExchange(dot_acc[a + 3u], 0u)), float(atomicExchange(dot_acc[a + 4u], 0u))) / float(wn);
+            vec4 b0 = vec4(float(atomicExchange(dot_acc[a + 5u], 0u)), float(atomicExchange(dot_acc[a + 6u], 0u)),
+                           float(atomicExchange(dot_acc[a + 7u], 0u)), float(atomicExchange(dot_acc[a + 8u], 0u)));
+            vec4 b1 = vec4(float(atomicExchange(dot_acc[a + 9u], 0u)), float(atomicExchange(dot_acc[a + 10u], 0u)),
+                           float(atomicExchange(dot_acc[a + 11u], 0u)), float(atomicExchange(dot_acc[a + 12u], 0u)));
+            float bands = dot(b0, vec4(1.0)) + dot(b1, vec4(1.0));
+            if (bands > 0.0) { b0 *= 8.0 / bands; b1 *= 8.0 / bands; } else { b0 = vec4(1.0); b1 = vec4(1.0); }
+            float fresh = dep + d3, kept = h3 * g.lm.w * exp(-dt / g.lm.w) + s1 * x1 + s2 * x2;
+            float k = dot_lit[i * 3u].z > 0.0 ? fresh / max(fresh + kept, 1e-20) : 1.0;
+            dot_lit[i * 3u] = mix(dot_lit[i * 3u], now, k);
+            dot_lit[i * 3u + 1u] = mix(dot_lit[i * 3u + 1u], b0, k);
+            dot_lit[i * 3u + 2u] = mix(dot_lit[i * 3u + 2u], b1, k);
+        }
+    }
+    float e = dep + s1 * (1.0 - x1) + s2 * (1.0 - x2);
+    // Light held in the eye. It decays continuously from the moment each line
+    // landed, so a slowed picture has no flat band behind the beam.
+    // (v0.8.165) Kept as a rate: what this frame adds is divided by this frame's time
+    // constant, so a change of speed (the time constant follows it) neither brightens nor dims
+    // what the eye already holds. Kept as energy, a slow-down divided the light held from full
+    // speed by the slow exposure, and the screen flashed white.
+    float te = g.lm.w, x3 = exp(-dt / te);
+    h3 = h3 * x3 + (s1 * eyeShare(te, dc.x) * (x3 - x1) + s2 * eyeShare(te, dc.y) * (x3 - x2) + d3) / te;
+    dot_state[b + 1u] = s1 * x1 + d1;
+    dot_state[b + 2u] = s2 * x2 + d2;
+    dot_state[b + 3u] = h3;
+    // Sulphide phosphors saturate at high excitation rate.
+    float sat = g.phos.x > 0.0 ? 1.0 / (1.0 + e / max(dt, 1e-7) / g.phos.x) : 1.0;
+    float sat_eye = g.phos.x > 0.0 ? 1.0 / (1.0 + h3 / g.phos.x) : 1.0;
+    // At full speed the whole picture is a frame's worth of light. Slowed down,
+    // what shows is the light still held from each line, at the brightness a frame's own
+    // light has at that speed (phos.z, `slow_look`): (v0.8.165) before, ÷ the exposure, it was
+    // brighter than the frames' by the eye's time constant against the frame's drawn time —
+    // twice in PAL (two frames a field) and in frames the drive left short.
+    float light = mix(h3 * sat_eye * g.phos.z, e * sat / max(g.frame.y, 1e-6), g.room.w) * g.lm[c];
+    // Scattered electrons land on every colour alike, as a faint haze.
+    float haze = 0.0;
+    if (g.feat2.x > 0.5) {
+        vec2 uv = (vec2(dots[i].cx, dots[i].cy) / g.maps.xy * 0.5 + 0.5) * vec2(HAZE_FINE_W, HAZE_FINE_H) - 0.5;
+        ivec2 a = clamp(ivec2(floor(uv)), ivec2(0), ivec2(HAZE_FINE_W, HAZE_FINE_H) - 2);
+        vec2 f = clamp(uv - vec2(a), 0.0, 1.0);
+        uint o = HAZE_FINE_OFF + uint(a.y) * HAZE_FINE_W + uint(a.x);
+        float h = mix(mix(scatter_now[o], scatter_now[o + 1u], f.x), mix(scatter_now[o + HAZE_FINE_W], scatter_now[o + HAZE_FINE_W + 1u], f.x), f.y);
+        // Per area to per volume: three volumes share each slot's area.
+        haze = g.feat3.y * h * (g.mask.x * g.mask.y / 3.0) * g.lm[c] / max(g.frame.y, 1e-6);
+    }
+    dot_state[b] = light + haze;
+    // What the camera pass draws on the phosphor itself reads the same eye persistence as the
+    // film: the last misc.z frames, each by the tube time it drew (eyeW), in the same ring of 8
+    // (camera.comp, eyeSum), so a moving picture is held exactly as long either way and nothing
+    // smears. Interlaced, a slot is lit every other field; the window spans both fields.
+    float now_ = light + haze;
+    uint ring = uint(g.cam_fwd.w), count = uint(ceil(g.misc.z));
+    light_ring[i * 8u + ring] = now_;
+    float held_sum = 0.0;
+    for (uint n = 0u; n < count; n++) {
+        held_sum += eyeW(n) * light_ring[i * 8u + (ring + 8u - n) % 8u];
+    }
+    light_avg[i] = vec2(held_sum, now_);
+    if (light > 0.0 && g.feat1.w > 0.5) {
+        // Low-resolution record of the screen's light for reflections.
+        vec2 uv = (vec2(dots[i].cx, dots[i].cy) / g.maps.xy * 0.5 + 0.5) * vec2(EM_W, EM_H);
+        uvec2 cell = min(uvec2(max(uv, vec2(0.0))), uvec2(EM_W - 1u, EM_H - 1u));
+        atomicAdd(map_dep[EM_OFF + (cell.y * EM_W + cell.x) * 3u + c], uint(light * MAP_FIX));
+    }
+}

@@ -1,0 +1,15 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Line endings that must stay the same whatever system the files are checked out on
+*.bat text eol=crlf
+*.sh  text eol=lf
+
+# Binary files
+*.bin binary
+*.spv binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.otf binary
+*.ttf binary

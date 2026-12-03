@@ -1,0 +1,100 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The room's bass as a real wave. Below about 200 Hz sound is not rays: it stands in the room as
+// modes, bends around the set and fills the corners. So this solves the wave equation itself on a
+// grid over the whole room, live, with the speakers' own low signal as the source. Each dispatch is
+// one time step, at about 5 kHz (Botteldooren 1995; Savioja 2010). Walls lose energy at their
+// own low band absorption (Bilbao's boundary scheme), and the set is a rigid block.
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 8) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+ivec3 size_() { return ivec3(g.wave[0].xyz); }
+int cell(ivec3 c) { ivec3 n = size_(); return c.x + n.x * (c.y + n.y * c.z); }
+bool solid(ivec3 c) { return all(greaterThanEqual(c, ivec3(g.wave[6].xyz))) && all(lessThan(c, ivec3(g.wave[7].xyz))); }
+
+// The pressure at a point, between the air cells around it, or `other` inside something solid.
+float heard(uint base, vec3 p, float other) {
+    vec3 f = (p - g.wave[1].xyz) / g.wave[1].w - 0.5;
+    ivec3 n = size_(), i = clamp(ivec3(floor(f)), ivec3(0), n - 2);
+    f = clamp(f - vec3(i), vec3(0.0), vec3(1.0));
+    float sum = 0.0, weight = 0.0;
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2), c = i + o;
+        if (solid(c)) continue;
+        vec3 u = mix(1.0 - f, f, vec3(o));
+        float w = u.x * u.y * u.z;
+        sum += w * wave_p[base + uint(cell(c))];
+        weight += w;
+    }
+    return weight > 1e-4 ? sum / weight : other;
+}
+
+const uint POINTS = 12u, WAVE_RING = 2048u;
+
+void main() {
+    uint turn = pc.mode >> 1, cells = uint(g.wave[8].z);
+    uint now = (pc.mode & 1u) * cells, old = cells - now;
+    ivec3 c = ivec3(gl_GlobalInvocationID), n = size_();
+    if (c == ivec3(0)) {
+        // What the ears hear this step, with the head moving smoothly across the frame.
+        float t = (float(turn) + 0.5) / max(g.wave[6].w, 1.0);
+        wave_out[turn] = vec2(heard(now, mix(g.wave[4].xyz, g.wave[2].xyz, t), 0.0), heard(now, mix(g.wave[5].xyz, g.wave[3].xyz, t), 0.0));
+        if (g.wave[11].z > 0.5) {
+            // The sphere around the head, as spherical harmonics, for wave_ears.comp.
+            float mid = heard(now, mix(wave_read[POINTS * 2u + 1u].xyz, wave_read[POINTS * 2u].xyz, t), 0.0);
+            vec4 sum = vec4(0.0);
+            for (uint i = 0u; i < POINTS; i++) {
+                sum += wave_read[POINTS * 2u + 2u + i] * heard(now, mix(wave_read[POINTS + i].xyz, wave_read[i].xyz, t), mid);
+            }
+            uint at = (uint(g.wave[11].w) + turn) % WAVE_RING;
+            wave_chan[at] = sum;
+        }
+    }
+    if (any(greaterThanEqual(c, n)) || solid(c)) return;
+    int at = cell(c);
+    float p = wave_p[now + uint(at)], sum = 0.0, loss = 0.0;
+    // Most of the room is air with air all around it.
+    bool open_ = all(greaterThan(c, ivec3(0))) && all(lessThan(c, n - 1))
+        && (any(lessThan(c, ivec3(g.wave[6].xyz) - 1)) || any(greaterThan(c, ivec3(g.wave[7].xyz))));
+    if (open_) {
+        int across = n.x, level = n.x * n.y;
+        uint u = now + uint(at);
+        sum = wave_p[u - 1u] + wave_p[u + 1u] + wave_p[u - uint(across)] + wave_p[u + uint(across)] + wave_p[u - uint(level)] + wave_p[u + uint(level)] - 6.0 * p;
+        float flying = 2.0 * p - wave_p[old + uint(at)] + g.wave[0].w * sum;
+        if (at == int(g.wave[8].x)) flying += wave_in[turn].x * g.wave[2].w;
+        if (at == int(g.wave[8].y)) flying += wave_in[turn].y * g.wave[2].w;
+        wave_p[old + uint(at)] = flying;
+        return;
+    }
+    // Each side: the next cell, or a wall that takes its share, or the set's rigid side.
+    if (c.x > 0) { ivec3 m = c - ivec3(1, 0, 0); if (!solid(m)) sum += wave_p[now + uint(cell(m))] - p; } else loss += g.wave[3].w;
+    if (c.x < n.x - 1) { ivec3 m = c + ivec3(1, 0, 0); if (!solid(m)) sum += wave_p[now + uint(cell(m))] - p; } else loss += g.wave[3].w;
+    if (c.z > 0) { ivec3 m = c - ivec3(0, 0, 1); if (!solid(m)) sum += wave_p[now + uint(cell(m))] - p; } else loss += g.wave[3].w;
+    if (c.z < n.z - 1) { ivec3 m = c + ivec3(0, 0, 1); if (!solid(m)) sum += wave_p[now + uint(cell(m))] - p; } else loss += g.wave[3].w;
+    if (c.y > 0) { ivec3 m = c - ivec3(0, 1, 0); if (!solid(m)) sum += wave_p[now + uint(cell(m))] - p; } else loss += g.wave[4].w;
+    if (c.y < n.y - 1) { ivec3 m = c + ivec3(0, 1, 0); if (!solid(m)) sum += wave_p[now + uint(cell(m))] - p; } else loss += g.wave[5].w;
+    float push = 0.0;
+    if (g.wave[11].x > 0.5) {
+        // The low frequency side of a wall's absorption: extra loss, or less, on what a slow
+        // filter of the pressure does, so that a wall can absorb by frequency.
+        float extra = 0.0;
+        if (c.x == 0) extra += g.wave[10].x;
+        if (c.x == n.x - 1) extra += g.wave[10].x;
+        if (c.z == 0) extra += g.wave[10].x;
+        if (c.z == n.z - 1) extra += g.wave[10].x;
+        if (c.y == 0) extra += g.wave[10].y;
+        if (c.y == n.y - 1) extra += g.wave[10].z;
+        if (extra != 0.0) {
+            vec2 slow = wave_low[at];
+            float now_ = slow.x + (p - slow.x) * g.wave[11].y;
+            push = 2.0 * extra * (now_ - slow.x);
+            wave_low[at] = vec2(now_, slow.x);
+        }
+    }
+    float next = (2.0 * p - (1.0 - loss) * wave_p[old + uint(at)] + g.wave[0].w * sum - push) / (1.0 + loss);
+    if (at == int(g.wave[8].x)) next += wave_in[turn].x * g.wave[2].w;
+    if (at == int(g.wave[8].y)) next += wave_in[turn].y * g.wave[2].w;
+    wave_p[old + uint(at)] = next;
+}

@@ -1,0 +1,940 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sound in the room, by rays. Sound travels 343 metres a second, about 6 metres in one
+// display frame, so a ray doesn't have to finish in a frame. Each path here stays in flight
+// from frame to frame and only casts its next ray when its sound would really reach the
+// next surface, on and on until its energy is gone.
+//
+// Paths can start at the listener or at the speakers. Sound goes both ways alike, so from
+// the listener each path starts in a known direction, which is the direction its sound
+// arrives from, and each bounce tests both speakers, so one set of rays serves both.
+//
+// A path carries energy in eight octave bands. At each surface it loses what that surface
+// absorbs, then goes on either as a mirror reflection or scattered (Schroder 2011;
+// Vorlander 2020; Savioja and Svensson 2015). What it delivers is recorded by speaker, band,
+// arrival direction and time, in the room's frame, so a turn of the head needs no new rays.
+// crt_audio turns that into Ambisonics and on through the head. The straight path and the
+// first mirror reflections off the room (mode 3) are found exactly, not by chance, and other
+// mirror paths in the first 80 ms are handed over one by one as real echoes.
+#include "common.glsl"
+#include "sound_dirs.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+const float SPEED = 343.0;
+const float LONGEST = SPEED * 2.48;
+const vec4 F0 = vec4(62.5, 125.0, 250.0, 500.0), F1 = vec4(1000.0, 2000.0, 4000.0, 8000.0);
+// Places for one speaker's mirror images: -3 to 3 rooms across, -11 to 11 rooms up. Matches renderer.rs.
+const uint SOUND_IMAGES = 7u * 7u * 23u;
+// Fixed scatter points for one speaker: 144 on the floor, 144 on the ceiling, 48 on each wall.
+const uint SOUND_POINTS = 480u;
+// Fixed scatter paths and how many bounces each follows, and the cells of the rest: 128 directions by
+// 30 steps of time, for each speaker. Matches renderer.rs and arrive.comp.
+const uint FIXED_PATHS = 512u, FIXED_HOPS = 6u, REST_STEPS = 30u;
+// Points of shell that give out sound, how many arrivals each gives, how far apart they are in
+// seconds, and how fast the sound inside the set dies away, as energy.
+const uint LEAK_SPOTS = 8u, LEAK_TIMES = 4u;
+const float LEAK_STEP = 0.0025, LEAK_DECAY = 0.004;
+// The time the separate echoes cover, in metres of travel.
+const float EARLY_METRES = SPEED * 0.08;
+const uint WHAT = M_BEZEL | M_SHELL | M_FUNNEL | M_GLASS_OUT;
+// Kinds of surface.
+const uint FLOOR = 0u, WALL = 1u, CEILING = 2u, PLASTIC = 3u, GLASS = 4u;
+
+float rnd(inout uint s) { s = pcg(s); return float(s) / 4294967296.0; }
+
+// Absorption by octave band and the share scattered, from typical published tables (Kuttruff,
+// Room Acoustics, app.; Vorlander, Auralization, app. A): wood floor, painted plaster, plaster
+// board ceiling. The hard plastic and tube glass are estimates. "Room softness" stands for
+// carpet, curtains and furniture, which the scene doesn't have.
+void surfaceOf(uint kind, out vec4 a0, out vec4 a1, out vec4 s0, out vec4 s1) {
+    float soft = g.sound7.y;
+    vec4 t0 = vec4(0.10, 0.15, 0.25, 0.35), t1 = vec4(0.45, 0.50, 0.50, 0.50);
+    // The share scattered rises with frequency: a surface only scatters waves about the size of
+    // its roughness or smaller. These are estimates that follow that trend.
+    s0 = vec4(0.02, 0.03, 0.05, 0.08);
+    s1 = vec4(0.12, 0.20, 0.30, 0.40);
+    if (kind == FLOOR) { a0 = vec4(0.15, 0.15, 0.11, 0.10); a1 = vec4(0.07, 0.06, 0.07, 0.07); }
+    else if (kind == WALL) { a0 = vec4(0.02, 0.02, 0.02, 0.03); a1 = vec4(0.03, 0.04, 0.05, 0.05); }
+    else if (kind == CEILING) { a0 = vec4(0.25, 0.25, 0.10, 0.05); a1 = vec4(0.04, 0.07, 0.09, 0.09); soft *= 0.3; }
+    else if (kind == PLASTIC) {
+        a0 = vec4(0.03, 0.03, 0.03, 0.03); a1 = vec4(0.04, 0.05, 0.06, 0.06); soft = 0.0;
+        s0 = vec4(0.03, 0.05, 0.10, 0.20); s1 = vec4(0.35, 0.50, 0.50, 0.50);
+    } else {
+        a0 = vec4(0.04, 0.04, 0.03, 0.03); a1 = vec4(0.03, 0.02, 0.02, 0.02); soft = 0.0;
+        s0 = vec4(0.01, 0.01, 0.02, 0.03); s1 = vec4(0.04, 0.05, 0.06, 0.06);
+    }
+    a0 += (1.0 - a0) * t0 * soft;
+    a1 += (1.0 - a1) * t1 * soft;
+    if (kind <= CEILING) {
+        s0 += (1.0 - s0) * vec4(0.20, 0.25, 0.30, 0.40) * soft;
+        s1 += (1.0 - s1) * vec4(0.50, 0.60, 0.70, 0.80) * soft;
+    }
+}
+
+// The room's planes. With the walls off there is only the floor, in the open.
+float roomHit(vec3 o, vec3 d, out vec3 n, out uint kind) {
+    float t = 1e9;
+    n = vec3(0.0, 1.0, 0.0);
+    kind = FLOOR;
+    if (d.y < 0.0) t = max((g.stage.x - o.y) / d.y, 0.0);
+    if (g.room2.x > 0.5) {
+        if (d.y > 0.0) {
+            float a = (g.stage.x + g.room2.z - o.y) / d.y;
+            if (a < t) { t = a; n = vec3(0.0, -1.0, 0.0); kind = CEILING; }
+        }
+        vec2 rel = vec2(o.x - g.stage.y, o.z - g.stage.z);
+        float R = g.room2.y;
+        if (abs(d.x) > 1e-6) {
+            float a = (sign(d.x) * R - rel.x) / d.x;
+            if (a > 0.0 && a < t) { t = a; n = vec3(-sign(d.x), 0.0, 0.0); kind = WALL; }
+        }
+        if (abs(d.z) > 1e-6) {
+            float a = (sign(d.z) * R - rel.y) / d.z;
+            if (a > 0.0 && a < t) { t = a; n = vec3(0.0, 0.0, -sign(d.z)); kind = WALL; }
+        }
+    }
+    return t;
+}
+
+// Whether a ray comes near the set at all. The room is mostly empty air, so most rays only need
+// this test, and only the rest are traced through the set's geometry.
+bool nearSet(vec3 o, vec3 d, float len) {
+    vec3 inv = 1.0 / d;
+    vec3 a = (g.sound8.xyz - o) * inv, b = (g.sound9.xyz - o) * inv;
+    vec3 lo = min(a, b), hi = max(a, b);
+    float enter = max(max(lo.x, lo.y), lo.z), leave = min(min(hi.x, hi.y), hi.z);
+    return leave >= max(enter, 0.0) && enter < len;
+}
+
+// The next thing a ray meets: the room, or the set by ray.
+float firstHit(vec3 o, vec3 d, out vec3 n, out uint kind, inout uint sent) {
+    float t = roomHit(o, d, n, kind);
+    if (!nearSet(o, d, min(t, 40.0))) return t;
+    sent += 1u;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, WHAT, o, 1e-3, d, min(t, 40.0));
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return t;
+    float at = rayQueryGetIntersectionTEXT(q, true);
+    uint obj = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+    if (obj == 0u) {
+        vec3 p = o + d * at;
+        n = nOut(p.xy);
+        kind = GLASS;
+    } else {
+        uint offset = obj == 2u ? 0u : obj == 4u ? uint(g.conv.w) : uint(g.conv.z);
+        uint tri = (uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) + offset) * 3u;
+        vec2 bc = rayQueryGetIntersectionBarycentricsEXT(q, true);
+        n = normalize(attrs[tri].xyz * (1.0 - bc.x - bc.y) + attrs[tri + 1u].xyz * bc.x + attrs[tri + 2u].xyz * bc.y);
+        kind = PLASTIC;
+    }
+    if (dot(n, d) > 0.0) n = -n;
+    return at;
+}
+
+bool seen(vec3 a, vec3 d, float len, inout uint sent) {
+    if (!nearSet(a, d, len)) return true;
+    sent += 1u;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, WHAT, a, 1e-3, d, len);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+vec3 earAxis(uint ear) { return ear == 0u ? g.sound2.xyz : g.sound1.xyz; }
+vec3 speakerAt(uint s) { return vec3((s == 0u ? -1.0 : 1.0) * g.sound4.x, g.sound4.yz); }
+bool fromEars() { return g.sound7.z > 0.5; }
+bool tracedEchoes() { return (g.sound_clock.y & 2u) != 0u; }
+bool restOnGpu() { return (g.sound_clock.y & 16u) != 0u; }
+bool scatterPoints() { return (g.sound_clock.y & 1u) != 0u && g.room2.x > 0.5; }
+
+uint nearestDir(vec3 d) {
+    uint best = 0u;
+    float most = -2.0;
+    for (uint k = 0u; k < SOUND_DIRECTIONS; k++) {
+        float c = dot(d, SOUND_DIRS[k]);
+        if (c > most) { most = c; best = k; }
+    }
+    return best;
+}
+
+// The cone beams its highs forward. `v` points from the speaker the way the sound leaves it.
+void beam(vec3 v, uint speaker, out vec4 d0, out vec4 d1) {
+    float z = v.z, side = max((1.0 + z) * 0.5, 0.0);
+    d0 = pow(vec4(side), vec4(0.0, 0.0, 0.2, 0.5));
+    d1 = pow(vec4(side), vec4(1.0, 2.0, 4.0, 8.0));
+    if ((g.sound_clock.y & 128u) != 0u) {
+        // An oval cone, wide across and short up and down, in the set's front: a piston's main
+        // lobe (Beranek 1954). Its narrow side beams less than its wide side.
+        float s2 = max(1.0 - z * z, 0.0), s = sqrt(s2);
+        float across = s > 1e-4 ? v.x / s : 1.0, up = s > 1e-4 ? v.y / s : 0.0;
+        float a = sqrt(0.055 * 0.055 * across * across + 0.032 * 0.032 * up * up);
+        vec4 x0 = 2.0 * PI * F0 / SPEED * a * (z > 0.0 ? s : 1.0), x1 = 2.0 * PI * F1 / SPEED * a * (z > 0.0 ? s : 1.0);
+        vec4 c0 = max(exp(-x0 * x0 / 4.0), vec4(0.02)), c1 = max(exp(-x1 * x1 / 4.0), vec4(0.02));
+        // Behind the front, what the old pattern lost from side on.
+        float rear = z < 0.0 ? 1.0 / 0.5 : 1.0;
+        d0 = z > 0.0 ? c0 : c0 * min(d0 * rear, vec4(1.0));
+        d1 = z > 0.0 ? c1 : c1 * min(d1 * rear, vec4(1.0));
+    }
+    if ((g.sound_clock.y & 64u) != 0u) {
+        // The cabinet's pattern, solved as a wave, in the bands where its size matters. The grid
+        // only holds the left speaker: the right is its mirror image.
+        float polar = acos(clamp(z, -1.0, 1.0)), round_ = atan(v.y, speaker == 0u ? v.x : -v.x);
+        int row = clamp(int(polar / PI * 9.0), 0, 8), k = int(mod(round_ / (2.0 * PI), 1.0) * 18.0) % 18;
+        vec4 a = cab_pattern[(row * 18 + k) * 2], b = cab_pattern[(row * 18 + k) * 2 + 1];
+        d0.z = a.z;
+        d0.w = a.w;
+        d1.x = b.x;
+    }
+}
+
+// How much of each band gets around the set when the straight way is blocked. Each of the four
+// sides is a barrier edge, by Maekawa's formula on the extra distance around it, and their energy
+// adds. Long waves come around all of the sides, and short waves stay in the shadow.
+void around(vec3 a, vec3 b, out vec4 g0, out vec4 g1) {
+    vec3 lo = g.sound8.xyz, hi = g.sound9.xyz, v = b - a;
+    float len = length(v);
+    float ta = abs(v.z) < 1e-5 ? 0.0 : (hi.z - a.z) / v.z, tb = abs(v.z) < 1e-5 ? 1.0 : (lo.z - a.z) / v.z;
+    float t0 = clamp(min(ta, tb), 0.0, 1.0), t1 = clamp(max(ta, tb), 0.0, 1.0);
+    g0 = vec4(0.0);
+    g1 = vec4(0.0);
+    for (int side = 0; side < 4; side++) {
+        int axis = side / 2;
+        float edge = (side & 1) == 0 ? lo[axis] : hi[axis];
+        vec3 p = a + v * t0, q = a + v * t1;
+        p[axis] = edge;
+        q[axis] = edge;
+        float extra = max(length(p - a) + length(q - p) + length(b - q) - len, 0.0);
+        g0 += 1.0 / (3.0 + 40.0 * extra * F0 / SPEED);
+        g1 += 1.0 / (3.0 + 40.0 * extra * F1 / SPEED);
+    }
+    g0 = min(g0, vec4(1.0));
+    g1 = min(g1, vec4(1.0));
+}
+
+// Picks a band in proportion to its energy. Recording one band per arrival keeps this pass
+// to one write per delivery, and the sum over many paths is the same.
+uint pickBand(vec4 e0, vec4 e1, float sum, float u) {
+    float x = u * sum;
+    for (uint b = 0u; b < 4u; b++) {
+        x -= e0[b];
+        if (x <= 0.0) return b;
+    }
+    for (uint b = 0u; b < 4u; b++) {
+        x -= e1[b];
+        if (x <= 0.0) return b + 4u;
+    }
+    return 7u;
+}
+
+void record(uint speaker, uint dir, uint band, float metres, float energy, inout uint seed) {
+    float t = metres / SPEED;
+    uint bin = t < 0.08 ? uint(t * 750.0) : 60u + uint((t - 0.08) * 93.75);
+    if (bin >= SOUND_BINS) return;
+    float v = energy * SOUND_FIX;
+    if (!(v > 0.0)) return;
+    uint at = ((speaker * 8u + band) * SOUND_DIRECTIONS + dir) * SOUND_BINS + bin;
+    atomicAdd(sound_ir[at], uint(min(v, 1e9) + rnd(seed)));
+}
+
+// Scattered energy goes straight on to its destination: from the speakers to the head, or
+// from the speakers to the surface when the path started at the head.
+void rain(uint speaker, uint dir_bin, vec3 hit, vec3 n, float total, vec4 e0, vec4 e1, vec4 s0, vec4 s1, inout uint seed, inout uint sent) {
+    vec3 target_ = fromEars() ? speakerAt(speaker) : g.sound0.xyz;
+    vec3 to = target_ - hit;
+    float d = max(length(to), 1e-3);
+    vec3 l = to / d;
+    float c = dot(n, l);
+    if (c <= 0.0) return;
+    // The fixed scatter paths hold what arrives early this way.
+    if (restOnGpu() && total + d < EARLY_METRES) return;
+    e0 *= s0;
+    e1 *= s1;
+    if (fromEars()) {
+        vec4 d0, d1;
+        beam(-l, speaker, d0, d1);
+        e0 *= d0;
+        e1 *= d1;
+    }
+    float sum = dot(e0, vec4(1.0)) + dot(e1, vec4(1.0));
+    if (sum <= 0.0) return;
+    // From behind, the speaker's own pattern already says what reaches the back of the set.
+    bool rear = fromEars() && l.z > 0.0;
+    if (!rear && !seen(hit + n * 1e-3, l, max(d - 0.02, 2e-3), sent)) {
+        vec4 g0, g1;
+        around(hit, target_, g0, g1);
+        e0 *= g0;
+        e1 *= g1;
+        sum = dot(e0, vec4(1.0)) + dot(e1, vec4(1.0));
+    }
+    uint dir = fromEars() ? dir_bin : nearestDir(-l);
+    record(speaker, dir, pickBand(e0, e1, sum, rnd(seed)), total + d, sum * c / (PI * max(d * d, 0.04)), seed);
+}
+
+// A mirror path through the sphere around the speaker, or around the head. A path that has only
+// ever mirrored is one real echo with an exact time and direction, so while it is early it is kept
+// on its own. Any other is part of the scattered sound.
+void passing(uint speaker, uint dir_bin, vec3 first, bool chain, bool echo, bool exact, vec3 o, vec3 d, float len, float total, vec4 e0, vec4 e1, inout uint seed) {
+    float R = g.sound4.w;
+    vec3 to = (fromEars() ? speakerAt(speaker) : g.sound0.xyz) - o;
+    float t = dot(to, d);
+    // A leg that starts inside the sphere is off the set's own front, right beside the speaker. It
+    // never went from the speaker to there and back, so it is not an arrival.
+    if (dot(to, to) < R * R || t < 0.0 || t > len || dot(to, to) - t * t > R * R) return;
+    if (fromEars()) {
+        vec4 d0, d1;
+        beam(-d, speaker, d0, d1);
+        e0 *= d0;
+        e1 *= d1;
+    }
+    float sum = dot(e0, vec4(1.0)) + dot(e1, vec4(1.0));
+    if (sum <= 0.0) return;
+    float image = sqrt((total + t) * (total + t) + max(dot(to, to) - t * t, 0.0));
+    bool early = image < EARLY_METRES;
+    if (exact && early) return;
+    if (tracedEchoes() && chain && early) {
+        // The paths kept for echoes carry these, so the others leave them out.
+        if (!echo) return;
+        uint at = atomicAdd(echo_count, 1u);
+        if (at < SOUND_ECHOES) {
+            float k = 1.0 / (PI * R * R);
+            sound_echoes[at].at = vec4(fromEars() ? first : -d, image + float(speaker) * 1000.0);
+            sound_echoes[at].e0 = e0 * k;
+            sound_echoes[at].e1 = e1 * k;
+        }
+        return;
+    }
+    if (echo) return;
+    uint dir = fromEars() ? dir_bin : nearestDir(-d);
+    record(speaker, dir, pickBand(e0, e1, sum, rnd(seed)), image, sum / (PI * R * R), seed);
+}
+
+// What the flags on a path hold.
+// The number of bounces so far sits at F_COUNT, up to 15. F_ECHO marks a path kept for echoes.
+// F_PAST sends a path's next leg straight past the set.
+const uint F_MIRROR = 16u, F_PURE = 32u, F_COUNT = 64u, F_CHAIN = 1024u, F_ECHO = 2048u, F_PAST = 4096u, F_DIR = 8192u;
+// Below this a panel the size of the set stops being a mirror (Rindel 1986).
+const float SMALL_PANEL = 1200.0;
+
+// Casts the path's next ray from `o` and leaves it in flight towards what it meets. Mirror
+// paths that touched only the room's planes are left to the exact reflections while they are early.
+bool fly(inout SoundPath p, inout uint due, uint pick, uint flags, vec3 o, vec3 d, inout uint seed, inout uint sent) {
+    vec3 n;
+    uint kind;
+    bool past = (flags & F_PAST) != 0u;
+    flags &= ~F_PAST;
+    float t = past ? roomHit(o, d, n, kind) : firstHit(o, d, n, kind, sent);
+    bool ends = t >= 1e8;
+    float len = ends ? 40.0 : t;
+    bool mirror = (flags & F_MIRROR) != 0u, pure_ = (flags & F_PURE) != 0u;
+    bool exact = pure_ && (flags / F_COUNT & 15u) <= g.sound_clock.w;
+    if (mirror) {
+        uint dir = flags / F_DIR;
+        bool chain = (flags & F_CHAIN) != 0u, echo = (flags & F_ECHO) != 0u;
+        if (fromEars()) {
+            passing(0u, dir, p.first.xyz, chain, echo, exact, o, d, len, p.at.w, p.e0, p.e1, seed);
+            passing(1u, dir, p.first.xyz, chain, echo, exact, o, d, len, p.at.w, p.e0, p.e1, seed);
+        } else {
+            passing(pick, dir, p.first.xyz, chain, echo, exact, o, d, len, p.at.w, p.e0, p.e1, seed);
+        }
+    }
+    if (ends) return false;
+    p.at = vec4(o + d * t, p.at.w + t);
+    p.way = vec4(d, 0.0);
+    due += uint(t * 1000.0);
+    p.e0 *= exp(-g.sound5 * t);
+    p.e1 *= exp(-g.sound6 * t);
+    p.n = vec4(n, 1.0 + float(kind + (flags & ~15u)));
+    return true;
+}
+
+// The room's six planes: inward normal and distance.
+vec4 plane(uint k) {
+    float F = g.stage.x, R = g.room2.y;
+    if (k == 0u) return vec4(0.0, 1.0, 0.0, F);
+    if (k == 1u) return vec4(0.0, -1.0, 0.0, -(F + g.room2.z));
+    if (k == 2u) return vec4(-1.0, 0.0, 0.0, -(g.stage.y + R));
+    if (k == 3u) return vec4(1.0, 0.0, 0.0, g.stage.y - R);
+    if (k == 4u) return vec4(0.0, 0.0, -1.0, -(g.stage.z + R));
+    return vec4(0.0, 0.0, 1.0, g.stage.z - R);
+}
+vec3 mirrored(vec3 p, vec4 q) { return p - 2.0 * (dot(q.xyz, p) - q.w) * q.xyz; }
+// Where the line from a to b meets a plane, if that is on the room's surface between them.
+bool cross_(vec3 a, vec3 b, vec4 q, out vec3 x) {
+    vec3 v = b - a;
+    float t = (q.w - dot(q.xyz, a)) / dot(q.xyz, v);
+    x = a + v * t;
+    vec2 rel = abs(vec2(x.x - g.stage.y, x.z - g.stage.z));
+    float R = g.room2.y + 1e-3;
+    return t > 0.0 && t < 1.0 && rel.x <= R && rel.y <= R && x.y >= g.stage.x - 1e-3 && (g.room2.x < 0.5 || x.y <= g.stage.x + g.room2.z + 1e-3);
+}
+void loseAt(uint k, inout vec4 e0, inout vec4 e1) {
+    vec4 a0, a1, s0, s1;
+    surfaceOf(k == 0u ? FLOOR : k == 1u ? CEILING : WALL, a0, a1, s0, s1);
+    e0 *= (1.0 - a0) * (1.0 - s0);
+    e1 *= (1.0 - a1) * (1.0 - s1);
+}
+bool clear(vec3 a, vec3 b, inout uint sent) {
+    vec3 v = b - a;
+    float len = length(v);
+    return seen(a, v / len, len, sent);
+}
+
+// One fixed scatter path, from the ears out, by the numbers in `seed`. Its arrivals are left in
+// walk_at, walk_e0 and walk_e1, for each speaker and bounce, and what it returns is how much sound
+// it brings to the ears. With `near`, it starts a little to one side of this slot's own direction.
+const uint WALKED = FIXED_HOPS * 2u, KEPT_MOST = 64u;
+vec4 walk_at[WALKED], walk_e0[WALKED], walk_e1[WALKED];
+
+float walk(uint i, uint seed, bool near_, inout uint sent) {
+    for (uint n = 0u; n < WALKED; n++) walk_at[n] = vec4(0.0);
+    float z = 1.0 - (2.0 * float(i) + 1.0) / float(FIXED_PATHS), r = sqrt(max(1.0 - z * z, 0.0)), turn = float(i) * 2.3999632;
+    vec3 first = vec3(r * cos(turn), z, r * sin(turn));
+    if (near_) {
+        // About the size of a slot's share of the sphere.
+        float a = rnd(seed) * 6.2831853, u = rnd(seed) * 2.0 - 1.0, q = sqrt(max(1.0 - u * u, 0.0));
+        first = normalize(first + vec3(q * cos(a), u, q * sin(a)) * 0.09 * pow(rnd(seed), 1.0 / 3.0));
+    }
+    vec3 d = first, o = g.sound0.xyz;
+    vec4 e0 = vec4(1.0 / float(FIXED_PATHS)), e1 = e0;
+    float total = 0.0, brought = 0.0;
+    bool past = false;
+    for (uint hop = 0u; hop < FIXED_HOPS; hop++) {
+        vec3 n;
+        uint kind;
+        float t = past ? roomHit(o, d, n, kind) : firstHit(o, d, n, kind, sent);
+        past = false;
+        total += t;
+        if (t >= 1e8 || total >= EARLY_METRES) break;
+        vec3 hit = o + d * t;
+        e0 *= exp(-g.sound5 * t);
+        e1 *= exp(-g.sound6 * t);
+        vec4 a0, a1, s0, s1;
+        surfaceOf(kind, a0, a1, s0, s1);
+        float sum = dot(e0, vec4(1.0)) + dot(e1, vec4(1.0));
+        if (kind > CEILING) {
+            vec4 r0 = min(F0 * F0 / (SMALL_PANEL * SMALL_PANEL), vec4(1.0)), r1 = min(F1 * F1 / (SMALL_PANEL * SMALL_PANEL), vec4(1.0));
+            float through = dot(e0, 1.0 - r0) + dot(e1, 1.0 - r1);
+            if (sum * rnd(seed) < through) {
+                e0 *= (1.0 - r0) * sum / through;
+                e1 *= (1.0 - r1) * sum / through;
+                o = hit + d * 1e-3;
+                past = true;
+                continue;
+            }
+            e0 *= r0 * sum / (sum - through);
+            e1 *= r1 * sum / (sum - through);
+        }
+        e0 *= 1.0 - a0;
+        e1 *= 1.0 - a1;
+        // The first scatter off the room is the scatter points'.
+        if (hop > 0u || kind > CEILING || !scatterPoints()) {
+            for (uint speaker = 0u; speaker < 2u; speaker++) {
+                vec3 target_ = speakerAt(speaker), to = target_ - hit;
+                float far = max(length(to), 1e-3);
+                vec3 l = to / far;
+                float c = dot(n, l), metres = total + far;
+                if (c <= 0.0 || metres >= EARLY_METRES) continue;
+                vec4 b0, b1, q0 = e0 * s0, q1 = e1 * s1;
+                beam(-l, speaker, b0, b1);
+                q0 *= b0;
+                q1 *= b1;
+                if (l.z <= 0.0 && !seen(hit + n * 1e-3, l, max(far - 0.02, 2e-3), sent)) {
+                    around(hit, target_, b0, b1);
+                    q0 *= b0;
+                    q1 *= b1;
+                }
+                float k = 4.0 * PI * c * metres * metres / (PI * max(far * far, 0.04));
+                uint m = speaker * FIXED_HOPS + hop;
+                walk_at[m] = vec4(first, metres);
+                walk_e0[m] = q0 * k;
+                walk_e1[m] = q1 * k;
+                brought += (dot(q0, vec4(1.0)) + dot(q1, vec4(1.0))) * k / (metres * metres);
+            }
+        }
+        sum = dot(e0, vec4(1.0)) + dot(e1, vec4(1.0));
+        float spread = (dot(e0, s0) + dot(e1, s1)) / max(sum, 1e-30);
+        bool mirror = rnd(seed) >= spread;
+        e0 *= mirror ? (1.0 - s0) / (1.0 - spread) : s0 / spread;
+        e1 *= mirror ? (1.0 - s1) / (1.0 - spread) : s1 / spread;
+        if (mirror) d = reflect(d, n);
+        else {
+            float a = rnd(seed) * 6.2831853, r2 = rnd(seed), q = sqrt(r2);
+            vec3 u = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0))), v = cross(n, u);
+            d = u * (q * cos(a)) + v * (q * sin(a)) + n * sqrt(max(1.0 - r2, 0.0));
+        }
+        o = hit + n * 1e-3;
+    }
+    return brought;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 3u) {
+        // Exact mirror reflections off the floor, ceiling and walls. The mirror images of a speaker
+        // in a box form a lattice, one for each room, and each is a real path whose bounces are
+        // where the straight line to the head crosses the rooms' planes (Allen and Berkley 1979).
+        // So only images that exist are visited, by distance, and none are tried and rejected.
+        // Rays test that each is open. A third of them each frame is enough, because a new set of
+        // early responses is made every third frame.
+        if (i >= (SOUND_IMAGES + SOUND_POINTS) * 2u) return;
+        uint show = g.sound_clock.z;
+        if (show == 0u && (i + uint(g.frame.z)) % 3u != 0u) return;
+        uint sent = 0u;
+        sound_images[i * 3u] = vec4(0.0);
+        if (i >= SOUND_IMAGES * 2u) {
+            // Fixed scatter points on the floor, ceiling and walls, each standing for its share
+            // of the surface. The first scatter off a surface is a real arrival: exact delay and
+            // direction that change as the head moves, unlike random arrivals.
+            if (!scatterPoints()) return;
+            uint q = i - SOUND_IMAGES * 2u, speaker = q / SOUND_POINTS, k = q % SOUND_POINTS;
+            bool flat_ = k < 288u;
+            uint surface = flat_ ? k / 144u : 2u + (k - 288u) / 48u, cell = flat_ ? k % 144u : (k - 288u) % 48u;
+            uint h0 = pcg(k * 7919u + 17u), h1 = pcg(h0);
+            float R = g.room2.y, H_ = g.room2.z;
+            float u = (float(cell % 12u) + float(h0) / 4294967296.0) / 12.0;
+            float w = (float(cell / 12u) + float(h1) / 4294967296.0) / (flat_ ? 12.0 : 4.0);
+            vec3 lo = vec3(g.stage.y - R, g.stage.x, g.stage.z - R), size = vec3(2.0 * R, H_, 2.0 * R);
+            vec3 P = surface < 2u ? lo + size * vec3(u, float(surface), w)
+                   : surface < 4u ? lo + size * vec3(float(3u - surface), w, u)
+                                  : lo + size * vec3(u, w, float(5u - surface));
+            vec3 N = plane(surface).xyz, S = speakerAt(speaker), Ear = g.sound0.xyz;
+            if (any(lessThan(Ear, lo)) || any(greaterThan(Ear, lo + size))) return;
+            vec3 toP = P - S, toH = Ear - P;
+            float d1 = length(toP), d2 = length(toH), c1 = -dot(N, toP) / d1, c2 = dot(N, toH) / d2;
+            if (c1 <= 0.0 || c2 <= 0.0) return;
+            vec4 e0, e1, g0, g1, a0, a1, s0, s1;
+            beam(toP / d1, speaker, e0, e1);
+            if (toP.z > 0.0 && !clear(S, P, sent)) { around(S, P, g0, g1); e0 *= g0; e1 *= g1; }
+            if (!clear(P, Ear, sent)) { around(P, Ear, g0, g1); e0 *= g0; e1 *= g1; }
+            if (sent > 0u) atomicAdd(rays[10], sent);
+            surfaceOf(surface == 0u ? FLOOR : surface == 1u ? CEILING : WALL, a0, a1, s0, s1);
+            float metres = d1 + d2, area = flat_ ? size.x * size.z / 144.0 : size.x * size.y / 48.0;
+            float share = c1 * c2 * area * metres * metres / (PI * max(d1 * d1, 0.04) * max(d2 * d2, 0.04));
+            e0 *= (1.0 - a0) * s0 * share * exp(-g.sound5 * metres);
+            e1 *= (1.0 - a1) * s1 * share * exp(-g.sound6 * metres);
+            sound_images[i * 3u] = vec4(-toH / d2, metres);
+            sound_images[i * 3u + 1u] = e0;
+            sound_images[i * 3u + 2u] = e1;
+            return;
+        }
+        uint speaker = i / SOUND_IMAGES, k = i % SOUND_IMAGES;
+        ivec3 n = ivec3(k % 7u, (k / 7u) % 23u, k / 161u) - ivec3(3, 11, 3);
+        ivec3 left = abs(n);
+        int bounces = left.x + left.y + left.z;
+        if (bounces == 0 || bounces > int(g.sound_clock.w) || bounces > 15) return;
+        // With the walls off there is only the floor, once.
+        bool walls = g.room2.x > 0.5;
+        if (!walls && n != ivec3(0, -1, 0)) return;
+        float R = g.room2.y;
+        vec3 lo = vec3(g.stage.y - R, g.stage.x, g.stage.z - R), size = vec3(2.0 * R, walls ? g.room2.z : 1e4, 2.0 * R);
+        vec3 S = speakerAt(speaker), H = g.sound0.xyz;
+        if (any(lessThan(H, lo)) || any(greaterThan(H, lo + size))) return;
+        vec3 odd = vec3(n & ivec3(1)), I = mix(S + vec3(n) * size, 2.0 * lo - S + vec3(n + 1) * size, odd);
+        vec3 v = H - I;
+        float metres = length(v);
+        if (metres >= EARLY_METRES) return;
+        // Along the line from the image to the head, one plane at a time.
+        ivec3 turn = -sign(n), at = ivec3(n.x > 0 ? n.x : n.x + 1, n.y > 0 ? n.y : n.y + 1, n.z > 0 ? n.z : n.z + 1);
+        vec3 points[16], from = S, first = vec3(0.0);
+        vec4 e0, e1;
+        for (int b = 0; b < bounces; b++) {
+            vec3 t = vec3(9.0);
+            for (int a = 0; a < 3; a++) {
+                if (left[a] > 0) t[a] = (lo[a] + float(at[a]) * size[a] - I[a]) / v[a];
+            }
+            int a = t.x <= t.y && t.x <= t.z ? 0 : t.y <= t.z ? 1 : 2;
+            vec3 u = mod(I + v * t[a] - lo, 2.0 * size);
+            vec3 x = lo + size - abs(u - size);
+            if (b == 0) {
+                first = normalize(x - S);
+                beam(first, speaker, e0, e1);
+            }
+            // Backward from the speaker, its own pattern says what gets past the set.
+            if (!(b == 0 && first.z <= 0.0) && !clear(from, x, sent)) {
+                vec4 g0, g1;
+                around(from, x, g0, g1);
+                e0 *= g0;
+                e1 *= g1;
+            }
+            loseAt(a != 1 ? 2u : (at.y & 1) == 0 ? 0u : 1u, e0, e1);
+            points[b] = x;
+            from = x;
+            left[a] -= 1;
+            at[a] += turn[a];
+        }
+        if (!clear(from, H, sent)) {
+            vec4 g0, g1;
+            around(from, H, g0, g1);
+            e0 *= g0;
+            e1 *= g1;
+        }
+        if (sent > 0u) atomicAdd(rays[10], sent);
+        if (dot(e0, vec4(1.0)) + dot(e1, vec4(1.0)) < 1e-6) return;
+        e0 *= exp(-g.sound5 * metres);
+        e1 *= exp(-g.sound6 * metres);
+        sound_images[i * 3u] = vec4(normalize(from - H), metres);
+        sound_images[i * 3u + 1u] = e0;
+        sound_images[i * 3u + 2u] = e1;
+        // The path itself, as bright as it is loud, for "Show echo paths".
+        if (show == 5u || (show == 4u && bounces >= 4) || show == uint(bounces)) {
+            float level = sqrt((dot(e0, vec4(1.0)) + dot(e1, vec4(1.0))) / 8.0) / metres;
+            vec3 ink = (speaker == 0u ? vec3(170.0, 90.0, 0.0) : vec3(0.0, 90.0, 170.0)) * clamp(level * level * 30.0, 0.008, 1.0);
+            drawLine(S, points[0], ink, 512);
+            for (int b = 1; b < bounces; b++) drawLine(points[b - 1], points[b], ink, 512);
+            drawLine(from, H, ink, 512);
+        }
+        return;
+    }
+    if (pc.mode == 5u) {
+        // Fixed scatter paths: rays that start the same way each time and scatter by the same
+        // numbers, so that each arrival is a real path with an exact delay and direction, which
+        // moves as the head moves, of any number of scatters. The arrivals of each bounce go
+        // through the head's filter one by one (arrive.comp). Together they stand for all the
+        // scattered sound of the first 80 ms that arrives straight from a surface.
+        if (i >= FIXED_PATHS || (i + uint(g.frame.z)) % 3u != 0u) return;
+        uint base = (SOUND_IMAGES + SOUND_POINTS) * 2u, sent = 0u;
+        if (!restOnGpu()) {
+            for (uint n = 0u; n < WALKED; n++) sound_images[(base + (n / FIXED_HOPS) * FIXED_PATHS * FIXED_HOPS + i * FIXED_HOPS + n % FIXED_HOPS) * 3u] = vec4(0.0);
+            return;
+        }
+        uint fixed_ = pcg(i * 48271u + 11u), flags_ = g.sound_clock.y;
+        bool reuse = (flags_ & 256u) != 0u, roll = (flags_ & 512u) != 0u;
+        // While the ears stay put a slot's paths are still good: they stay as they are, and only
+        // one turn in four tries a new one, so that the early sound doesn't shimmer.
+        if (reuse && (flags_ & 1024u) == 0u && sound_kept[i].count >= 32u && (((i + uint(g.frame.z)) / 3u + i) & 3u) != 0u) return;
+        float scale = 1.0;
+        if (reuse || roll) {
+            // A new try every time, near this slot's own direction, so that the slots keep
+            // covering all directions.
+            uint fresh = pcg(fixed_ + uint(g.frame.z) * 2654435u);
+            float strength = walk(i, fresh, true, sent);
+            if (reuse) {
+                // Spatiotemporal reservoir resampling (Bitterli 2020, Lin 2022), over time only:
+                // each slot holds the one path it has liked best in proportion, with a weight
+                // that keeps the total true, and looks at it again from where the ears are now.
+                // Each slot ends up about as strong as the average path, instead of most being
+                // faint and a few loud, so the same arrivals carry the sound more evenly.
+                PathKept k = sound_kept[i];
+                vec4 at[WALKED], e0[WALKED], e1[WALKED];
+                for (uint n = 0u; n < WALKED; n++) { at[n] = walk_at[n]; e0[n] = walk_e0[n]; e1[n] = walk_e1[n]; }
+                float old = k.count > 0u ? walk(i, k.seed, true, sent) : 0.0;
+                uint count = min(k.count, KEPT_MOST);
+                float sum = old * k.weight * float(count) + strength;
+                count += 1u;
+                uint seed = fresh;
+                bool change = sum > 0.0 && rnd(seed) * sum < strength;
+                if (change) {
+                    k.seed = fresh;
+                    old = strength;
+                    for (uint n = 0u; n < WALKED; n++) { walk_at[n] = at[n]; walk_e0[n] = e0[n]; walk_e1[n] = e1[n]; }
+                }
+                k.weight = old > 0.0 ? sum / (float(count) * old) : 0.0;
+                k.count = count;
+                sound_kept[i] = k;
+                scale = k.weight;
+            }
+        } else {
+            walk(i, fixed_, false, sent);
+        }
+        for (uint n = 0u; n < WALKED; n++) {
+            uint slot = base + (n / FIXED_HOPS) * FIXED_PATHS * FIXED_HOPS + i * FIXED_HOPS + n % FIXED_HOPS;
+            sound_images[slot * 3u] = walk_at[n];
+            sound_images[slot * 3u + 1u] = walk_e0[n] * scale;
+            sound_images[slot * 3u + 2u] = walk_e1[n] * scale;
+        }
+        if (sent > 0u) atomicAdd(rays[10], sent);
+        return;
+    }
+    if (pc.mode == 7u) {
+        // Sound that bends around the set's twelve edges. Each edge sends one arrival from the
+        // point where the way around is shortest (Keller 1962), weaker as the wave gets shorter.
+        if (i >= 24u) return;
+        uint base = (SOUND_IMAGES + SOUND_POINTS + FIXED_PATHS * FIXED_HOPS + SOUND_DIRECTIONS * REST_STEPS) * 2u, slot = base + i;
+        sound_images[slot * 3u] = vec4(0.0);
+        if ((g.sound_clock.y & 32u) == 0u) return;
+        uint speaker = i / 12u, e = i % 12u, sent = 0u;
+        int axis = int(e / 4u), u = (axis + 1) % 3, v = (axis + 2) % 3;
+        vec3 lo = g.sound8.xyz, hi = g.sound9.xyz, A = lo, B = lo;
+        B[axis] = hi[axis];
+        A[u] = (e & 1u) != 0u ? hi[u] : lo[u];
+        B[u] = A[u];
+        A[v] = (e & 2u) != 0u ? hi[v] : lo[v];
+        B[v] = A[v];
+        vec3 S = speakerAt(speaker), H = g.sound0.xyz, w = normalize(B - A);
+        float along = length(B - A), ts = dot(S - A, w), th = dot(H - A, w);
+        float rs = length(S - A - w * ts), rh = length(H - A - w * th);
+        vec3 E = A + w * clamp((ts * rh + th * rs) / max(rs + rh, 1e-4), 0.0, along);
+        vec3 out_ = normalize(E - 0.5 * (lo + hi)), Off = E + out_ * 0.01;
+        float d1 = length(E - S), d2 = length(H - E), metres = d1 + d2;
+        if (d1 < 0.02 || d2 < 0.02 || metres >= EARLY_METRES) return;
+        bool open_ = clear(S, Off, sent) && clear(Off, H, sent);
+        if (sent > 0u) atomicAdd(rays[10], sent);
+        if (!open_) return;
+        vec4 e0, e1;
+        beam((E - S) / d1, speaker, e0, e1);
+        float k = d1 / (d2 * metres) / (d1 * d1) * metres * metres * SPEED / (16.0 * PI * PI);
+        e0 *= k / F0 * exp(-g.sound5 * metres);
+        e1 *= k / F1 * exp(-g.sound6 * metres);
+        sound_images[slot * 3u] = vec4((E - H) / d2, metres);
+        sound_images[slot * 3u + 1u] = e0;
+        sound_images[slot * 3u + 2u] = e1;
+        return;
+    }
+    if (pc.mode == 8u) {
+        // Sound out through the shell. The back of each cone plays into the hollow set, and that
+        // sound stays in there for a few milliseconds before it gets out by the vents and through
+        // the thin plastic. So from behind or the side the whole body of the set sounds, and the
+        // ears can still tell where it is. The ears look at eight points inside the set, and each
+        // point of shell they see first gives out a short run of arrivals as the inside dies away.
+        if (i >= LEAK_SPOTS * LEAK_TIMES * 2u) return;
+        uint base = (SOUND_IMAGES + SOUND_POINTS + FIXED_PATHS * FIXED_HOPS + SOUND_DIRECTIONS * REST_STEPS) * 2u + 24u, slot = base + i;
+        sound_images[slot * 3u] = vec4(0.0);
+        if ((g.sound_clock.y & 2048u) == 0u) return;
+        uint speaker = i / (LEAK_SPOTS * LEAK_TIMES), rest = i % (LEAK_SPOTS * LEAK_TIMES), spot = rest / LEAK_TIMES, sent = 0u;
+        vec3 lo = g.sound8.xyz, hi = g.sound9.xyz, H = g.sound0.xyz;
+        vec3 aim = 0.5 * (lo + hi) + (hi - lo) * 0.3 * vec3(spot & 1u, (spot >> 1) & 1u, spot >> 2) * 2.0 - (hi - lo) * 0.3;
+        vec3 d = normalize(aim - H), n;
+        uint kind;
+        float t = firstHit(H, d, n, kind, sent);
+        if (sent > 0u) atomicAdd(rays[10], sent);
+        // The glass and the front panel give nothing out.
+        if (kind != PLASTIC || t >= 1e8) return;
+        vec3 at = H + d * t;
+        // Vents are in the back half: towards the front there is only the plastic.
+        float back = clamp((hi.z - at.z) / (hi.z - lo.z), 0.0, 1.0), share = mix(0.35, 1.0, smoothstep(0.2, 0.6, back)) * (1.0 - smoothstep(0.4, 0.8, n.z));
+        if (share <= 0.0) return;
+        float wait = (float(rest % LEAK_TIMES) + float(pcg(i * 7919u + 3u)) / 4294967296.0) * LEAK_STEP;
+        float metres = t + length(at - speakerAt(speaker)) * 1.2 + wait * SPEED;
+        if (metres >= EARLY_METRES) return;
+        float k = share / float(LEAK_SPOTS) * (1.0 - exp(-LEAK_STEP / LEAK_DECAY)) * exp(-wait / LEAK_DECAY);
+        // Arrivals fall with all of their length. This one starts again at the shell.
+        k *= metres * metres / max(t * t, 0.01);
+        sound_images[slot * 3u] = vec4(d, metres);
+        sound_images[slot * 3u + 1u] = g.sound_leak[0] * k * exp(-g.sound5 * t);
+        sound_images[slot * 3u + 2u] = g.sound_leak[1] * k * exp(-g.sound6 * t);
+        return;
+    }
+    if (pc.mode == 6u) {
+        // What the rays bring by paths the fixed ones can't reach, mirrored on the last leg, as
+        // one arrival per cell of direction and time, placed by a fixed number within its cell.
+        // It runs once per reading, on what the reading gathered.
+        uint cells = SOUND_DIRECTIONS * REST_STEPS * 2u;
+        if (i >= cells) return;
+        uint base = (SOUND_IMAGES + SOUND_POINTS + FIXED_PATHS * FIXED_HOPS) * 2u, slot = base + i;
+        uint speaker = i / (cells / 2u), rest = i % (cells / 2u), dir = rest / REST_STEPS, step_ = rest % REST_STEPS;
+        vec4 now0 = vec4(0.0), now1 = vec4(0.0);
+        for (uint band = 0u; band < 8u; band++) {
+            uint at = ((speaker * 8u + band) * SOUND_DIRECTIONS + dir) * SOUND_BINS + step_ * 2u;
+            float v = float(sound_ir[at]) + float(sound_ir[at + 1u]);
+            if (band < 4u) now0[band] = v; else now1[band - 4u] = v;
+        }
+        float scale = 1.0 / (SOUND_FIX * g.wave[9].w), k = g.wave[9].z;
+        vec4 mean0 = mix(rest_mean[i * 2u], now0 * scale, k), mean1 = mix(rest_mean[i * 2u + 1u], now1 * scale, k);
+        rest_mean[i * 2u] = mean0;
+        rest_mean[i * 2u + 1u] = mean1;
+        uint h = pcg(i * 2654435u + 7u);
+        float metres = (float(step_) + float(h) / 4294967296.0) * 2.0 / 750.0 * SPEED;
+        sound_images[slot * 3u] = restOnGpu() ? vec4(SOUND_DIRS[dir], max(metres, 0.5)) : vec4(0.0);
+        float w = 4.0 * PI * metres * metres;
+        sound_images[slot * 3u + 1u] = mean0 * w;
+        sound_images[slot * 3u + 2u] = mean1 * w;
+        return;
+    }
+    if (pc.mode == 1u) {
+        // How much of each band gets from each speaker to each ear. Longer waves pass around
+        // an obstacle, so each band tests a wider patch around the ear: about the first
+        // Fresnel zone, in which a band's sound is carried.
+        if (i >= 256u) return;
+        uint pair = i / 64u, band = (i % 64u) / 8u, k = i % 8u, ear = pair & 1u;
+        vec3 from = speakerAt(pair / 2u);
+        vec3 centre = g.sound0.xyz + earAxis(ear) * g.sound0.w;
+        vec3 v = centre - from;
+        float d = max(length(v), 1e-3);
+        v /= d;
+        vec3 u = normalize(cross(v, abs(v.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0))), w = cross(v, u);
+        float wave = SPEED / (band < 4u ? F0[band] : F1[band - 4u]);
+        float r = min(0.5 * sqrt(wave * d), 1.5) * sqrt((float(k) + 0.5) / 8.0);
+        float turn = (float(k) * 2.3999632 + float(pair) * 1.1) + float(band);
+        vec3 to = centre + (u * cos(turn) + w * sin(turn)) * r - from;
+        float len = length(to);
+        uint sent = 0u;
+        if (seen(from, to / len, len, sent)) atomicAdd(sound_direct[pair * 8u + band], 1u);
+        atomicAdd(rays[10], sent);
+        return;
+    }
+    if (pc.mode == 4u) {
+        // How full the paths are, from an even sample of them.
+        if (i < 4096u && sound_due[i * (uint(g.sound7.x) * 2u / 4096u)] != 0u) atomicAdd(rays[13], 1u);
+        return;
+    }
+    if (pc.mode == 2u) {
+        // The ears and the sound in flight, drawn over the picture.
+        if (i == 0u) {
+            float a = g.sound0.w;
+            vec3 c = g.sound0.xyz, e0 = earAxis(0u), e1 = earAxis(1u), f = g.sound3.xyz;
+            vec3 up = normalize(cross(e1, f));
+            for (int k = 0; k < 28; k++) {
+                float p = float(k) * 0.2243995, q = p + 0.2243995;
+                drawLine(c + a * (e1 * cos(p) + f * sin(p)), c + a * (e1 * cos(q) + f * sin(q)), vec3(30.0, 60.0, 30.0), 12);
+                drawLine(c + a * (e1 * cos(p) + up * sin(p)), c + a * (e1 * cos(q) + up * sin(q)), vec3(30.0, 60.0, 30.0), 12);
+            }
+            drawLine(c, c + f * a * 1.4, vec3(30.0, 60.0, 30.0), 24);
+            drawLine(c + e0 * a, c + e0 * (a + 0.03), vec3(120.0, 70.0, 0.0), 24);
+            drawLine(c + e1 * a, c + e1 * (a + 0.03), vec3(0.0, 70.0, 120.0), 24);
+            if (g.sound_clock.z != 0u) {
+                // The direct sound of each speaker, to read the echo paths against.
+                drawLine(speakerAt(0u), c, vec3(90.0, 90.0, 90.0), 512);
+                drawLine(speakerAt(1u), c, vec3(90.0, 90.0, 90.0), 512);
+            }
+            return;
+        }
+        if (i <= SOUND_DIRECTIONS * 2u) {
+            // How much arrives from each direction, as a spike out from the head.
+            float size = sound_spikes[i - 1u];
+            if ((g.sound_clock.y & 4u) == 0u || size <= 0.0) return;
+            uint speaker = (i - 1u) / SOUND_DIRECTIONS;
+            vec3 d = SOUND_DIRS[(i - 1u) % SOUND_DIRECTIONS];
+            vec3 ink = (speaker == 0u ? vec3(170.0, 90.0, 0.0) : vec3(0.0, 90.0, 170.0)) * (0.25 + 0.75 * size);
+            drawLine(g.sound0.xyz + d * g.sound0.w * 1.2, g.sound0.xyz + d * (g.sound0.w * 1.2 + size * 0.6), ink, 256);
+            return;
+        }
+        if ((g.sound_clock.y & 8u) == 0u) return;
+        uint total = uint(g.sound7.x) * 2u;
+        uint slot = (i * 2311u + uint(g.frame.z) * 7u) % total;
+        uint due = sound_due[slot];
+        if (due == 0u) return;
+        SoundPath p = sound_paths[slot];
+        vec3 now = p.at.xyz - p.way.xyz * max(float(int(due - g.sound_clock.x)) * 0.001, 0.0);
+        float loud = clamp(sqrt(max(max(p.e0.x, p.e0.y), max(p.e0.z, p.e0.w)) * g.sound2.w), 0.03, 1.0);
+        vec3 ink = fromEars() ? vec3(60.0, 110.0, 60.0) : (slot < total / 2u ? vec3(120.0, 70.0, 0.0) : vec3(0.0, 70.0, 120.0));
+        drawLine(now, now - p.way.xyz * 0.2, ink * loud, 12);
+        return;
+    }
+    uint each = uint(g.sound7.x);
+    if (i >= each * 2u) return;
+    // A path in flight only looks at the clock.
+    uint clock = g.sound_clock.x, due = sound_due[i];
+    if (due != 0u && int(due - clock) > 0) return;
+    uint speaker = i >= each ? 1u : 0u;
+    uint seed = pcg(i * 1973u + uint(g.frame.z) * 9277u + 26699u);
+    uint sent = 0u;
+    bool alive = true, hops = true;
+    SoundPath p;
+    if (due == 0u) {
+        // An empty place takes up a new path by chance, so that on average the wanted number
+        // start each frame, with no counter for every place to share.
+        if (rnd(seed) >= g.sound8.w) return;
+        float z = rnd(seed), phi = rnd(seed) * 6.2831853;
+        vec3 d;
+        // A share of new paths is kept for echoes: these only ever mirror and carry what stays
+        // mirrored, so high order echoes are not lost to the chance of scattering on the way. The
+        // others carry the rest. Each counts for the paths its kind gave up. It is chosen here, not
+        // by place, because echo paths end early and their places would fill more often.
+        float keep = tracedEchoes() ? g.sound9.w : 0.0;
+        bool echo = rnd(seed) < keep;
+        float share = echo ? 1.0 / keep : 1.0 / (1.0 - keep);
+        if (fromEars()) {
+            // Evenly over the whole sphere. With this start, each path delivers the speakers'
+            // sound as heard from its direction: one share of the sphere each.
+            z = z * 2.0 - 1.0;
+            float r = sqrt(max(1.0 - z * z, 0.0));
+            d = vec3(r * cos(phi), r * sin(phi), z);
+            p.e0 = vec4(1.0 / g.sound2.w) * share;
+            p.e1 = vec4(1.0 / g.sound2.w) * share;
+            p.at = vec4(g.sound0.xyz, 0.0);
+        } else {
+            // Evenly over the whole sphere, with the speaker's pattern deciding what goes where.
+            z = z * 2.0 - 1.0;
+            float r = sqrt(max(1.0 - z * z, 0.0));
+            d = vec3(r * cos(phi), r * sin(phi), z);
+            vec4 d0, d1;
+            beam(d, speaker, d0, d1);
+            p.e0 = d0 / g.sound2.w * share;
+            p.e1 = d1 / g.sound2.w * share;
+            p.at = vec4(speakerAt(speaker), 0.0);
+        }
+        p.way = vec4(0.0);
+        p.n = vec4(0.0);
+        p.first = vec4(d, 0.0);
+        uint flags = F_PURE + F_CHAIN + (echo ? F_ECHO : 0u) + (fromEars() ? nearestDir(d) * F_DIR : 0u) + (!fromEars() && z < 0.0 ? F_PAST : 0u);
+        due = clock;
+        alive = fly(p, due, speaker, flags, p.at.xyz, d, seed, sent);
+        hops = false;
+    } else {
+        p = sound_paths[i];
+    }
+    for (int hop = 0; hop < 4 && hops && alive && int(due - clock) <= 0; hop++) {
+        uint flags = uint(p.n.w) - 1u, kind = flags & 15u;
+        vec4 a0, a1, s0, s1;
+        surfaceOf(kind, a0, a1, s0, s1);
+        if (kind > CEILING) {
+            // The set is too small to mirror long waves. They go on past it, and this one path
+            // follows the bands it is worth following, by their energy.
+            vec4 r0 = min(F0 * F0 / (SMALL_PANEL * SMALL_PANEL), vec4(1.0)), r1 = min(F1 * F1 / (SMALL_PANEL * SMALL_PANEL), vec4(1.0));
+            float sum = dot(p.e0, vec4(1.0)) + dot(p.e1, vec4(1.0));
+            float through = dot(p.e0, 1.0 - r0) + dot(p.e1, 1.0 - r1);
+            if (sum * rnd(seed) < through) {
+                p.e0 *= (1.0 - r0) * sum / through;
+                p.e1 *= (1.0 - r1) * sum / through;
+                alive = fly(p, due, speaker, (flags & ~15u) | F_PAST, p.at.xyz + p.way.xyz * 1e-3, p.way.xyz, seed, sent);
+                continue;
+            }
+            p.e0 *= r0 * sum / (sum - through);
+            p.e1 *= r1 * sum / (sum - through);
+        }
+        p.e0 *= 1.0 - a0;
+        p.e1 *= 1.0 - a1;
+        // Bounces on until its energy is gone: a faint path either stops or goes on stronger,
+        // which keeps the total right.
+        float most = max(max(p.e0.x, p.e0.y), max(max(p.e0.z, p.e0.w), max(max(p.e1.x, p.e1.y), max(p.e1.z, p.e1.w))));
+        if (most < g.sound3.w) {
+            if (rnd(seed) < 0.5) { alive = false; break; }
+            p.e0 *= 2.0;
+            p.e1 *= 2.0;
+        }
+        if (p.at.w > LONGEST) { alive = false; break; }
+        vec3 n = p.n.xyz, hit = p.at.xyz, d;
+        uint dir = flags / F_DIR;
+        bool echo = (flags & F_ECHO) != 0u;
+        if (echo) {
+            if (p.at.w > EARLY_METRES) { alive = false; break; }
+            p.e0 *= 1.0 - s0;
+            p.e1 *= 1.0 - s1;
+        } else if (scatterPoints() && kind <= CEILING && (flags / F_COUNT & 15u) == 0u) {
+            // The scatter points hold this first scatter off the room.
+        } else if (fromEars()) {
+            rain(0u, dir, hit, n, p.at.w, p.e0, p.e1, s0, s1, seed, sent);
+            rain(1u, dir, hit, n, p.at.w, p.e0, p.e1, s0, s1, seed, sent);
+        } else {
+            rain(speaker, dir, hit, n, p.at.w, p.e0, p.e1, s0, s1, seed, sent);
+        }
+        // One path goes on, one way, with each band weighted for the share of it that goes that way.
+        float sum = dot(p.e0, vec4(1.0)) + dot(p.e1, vec4(1.0));
+        float spread = (dot(p.e0, s0) + dot(p.e1, s1)) / max(sum, 1e-30);
+        bool mirror = echo || rnd(seed) >= spread;
+        if (!echo) {
+            p.e0 *= mirror ? (1.0 - s0) / (1.0 - spread) : s0 / spread;
+            p.e1 *= mirror ? (1.0 - s1) / (1.0 - spread) : s1 / spread;
+        }
+        uint count = flags / F_COUNT & 15u;
+        bool pure_ = (flags & F_PURE) != 0u && mirror && kind <= CEILING && count < 15u;
+        uint next = dir * F_DIR + (mirror ? F_MIRROR : 0u) + (pure_ ? F_PURE : 0u) + ((flags & F_CHAIN) != 0u && mirror ? F_CHAIN : 0u)
+            + (flags & F_ECHO) + min(count + 1u, 15u) * F_COUNT;
+        if (mirror) d = reflect(p.way.xyz, n);
+        else {
+            float a = rnd(seed) * 6.2831853, r2 = rnd(seed), r = sqrt(r2);
+            vec3 u = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0))), v = cross(n, u);
+            d = u * (r * cos(a)) + v * (r * sin(a)) + n * sqrt(max(1.0 - r2, 0.0));
+        }
+        alive = fly(p, due, speaker, next, hit + n * 1e-3, d, seed, sent);
+    }
+    sound_paths[i] = p;
+    sound_due[i] = alive ? due | 1u : 0u;
+    // Counted from a sample of the paths. A shared counter touched by every path costs far
+    // more than the ray work it reports.
+    if ((i & 255u) == 0u) {
+        if (sent > 0u) atomicAdd(rays[10], sent * 256u);
+    }
+}

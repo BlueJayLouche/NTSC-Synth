@@ -1,0 +1,10 @@
+[package]
+name = "crt_audio"
+version.workspace = true
+edition.workspace = true
+description = "Binaural sound for the CRT simulator: room responses from ray traced echograms, two ears on a head."
+license = "Unlicense"
+publish = false
+
+[dependencies]
+realfft = "3"

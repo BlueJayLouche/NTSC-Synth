@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Applies this moment's picture to the measured transport. No rays. Mode 0 reads the
+// screen's light onto the nets and mode 3 onto the coarse net. Mode 1 lights the plane
+// from them, mode 2 the set, mode 4 the panel's lip.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 0u) {
+        // The plane's net first, then the lip's, stored after the coarse net's place.
+        bool fine = i >= SCREEN_NODES;
+        uint k = fine ? i - SCREEN_NODES : i;
+        if (fine && k >= LIP_NODES) return;
+        uvec2 cells = fine ? uvec2(LIP_CELLS_X, LIP_CELLS_Y) : uvec2(SCREEN_CELLS_X, SCREEN_CELLS_Y);
+        vec2 span = vec2(EM_W, EM_H) / vec2(cells);
+        vec2 centre = vec2(k % (cells.x + 1u), k / (cells.x + 1u)) * span;
+        ivec2 a = max(ivec2(floor(centre - span)), ivec2(0)), b = min(ivec2(ceil(centre + span)), ivec2(EM_W, EM_H));
+        // Tent weights: each point of the net fades to nothing at its neighbours.
+        vec3 sum = vec3(0.0);
+        float weight = 0.0;
+        for (int y = a.y; y < b.y; y++) {
+            for (int x = a.x; x < b.x; x++) {
+                vec2 d = abs(vec2(x, y) + 0.5 - centre) / span;
+                float w = max(1.0 - d.x, 0.0) * max(1.0 - d.y, 0.0);
+                uint o = EM_OFF + (uint(y) * EM_W + uint(x)) * 3u;
+                sum += w * vec3(map_val[o], map_val[o + 1u], map_val[o + 2u]);
+                weight += w;
+            }
+        }
+        vec3 light = max(bandsToLight(sum / max(weight, 1e-6)), vec3(0.0));
+        // The face also passes on the room light that falls on it.
+        if (g.light.x > 0.0) {
+            uvec2 node = fine ? uvec2(k % (LIP_CELLS_X + 1u), k / (LIP_CELLS_X + 1u)) : uvec2(k % (SCREEN_CELLS_X + 1u), k / (SCREEN_CELLS_X + 1u)) * 2u;
+            light += screenGlow((vec2(node) / vec2(LIP_CELLS_X, LIP_CELLS_Y) * 2.0 - 1.0) * g.maps.xy, screen_own[node.y * (LIP_CELLS_X + 1u) + node.x]);
+        }
+        screen_cells[fine ? LIP_FIRST + k : k] = vec4(light, 0.0);
+        return;
+    }
+    if (pc.mode == 3u) {
+        if (i >= GROUP_NODES) return;
+        vec2 own = vec2(i % (GROUP_CELLS_X + 1u), i / (GROUP_CELLS_X + 1u));
+        vec3 sum = vec3(0.0);
+        float weight = 0.0;
+        for (uint k = 0u; k < SCREEN_NODES; k++) {
+            vec2 at = vec2(k % (SCREEN_CELLS_X + 1u), k / (SCREEN_CELLS_X + 1u)) / vec2(SCREEN_CELLS_X, SCREEN_CELLS_Y) * vec2(GROUP_CELLS_X, GROUP_CELLS_Y);
+            vec2 d = abs(at - own);
+            float w = max(1.0 - d.x, 0.0) * max(1.0 - d.y, 0.0);
+            sum += w * screen_cells[k].xyz;
+            weight += w;
+        }
+        screen_cells[SCREEN_NODES + i] = vec4(sum / max(weight, 1e-6), 0.0);
+        return;
+    }
+    if (pc.mode == 4u) {
+        if (i >= uint(g.pass4.z)) return;
+        vec4 sum[3] = vec4[3](vec4(0.0), vec4(0.0), vec4(0.0));
+        for (uint k = 0u; k < LIP_NODES; k++) {
+            vec4 t = lip_t[i * LIP_RECORD + k];
+            vec3 c = screen_cells[LIP_FIRST + k].xyz;
+            sum[0] += t * c.x; sum[1] += t * c.y; sum[2] += t * c.z;
+        }
+        // The patch beside this lip point, read straight from the screen's light.
+        vec2 centre = nearCentre(bake[lip_ids[i]].pos_sky.xy);
+        float near_cell = 2.0 * NEAR_HALF / float(LIP_NEAR_SIDE);
+        // The room's light on the face changes slowly, so one value does for the patch.
+        vec3 near_glow = vec3(0.0);
+        if (g.light.x > 0.0) {
+            vec2 f = clamp((centre / g.maps.xy * 0.5 + 0.5) * vec2(LIP_CELLS_X, LIP_CELLS_Y), vec2(0.0), vec2(LIP_CELLS_X, LIP_CELLS_Y) - 0.001);
+            uvec2 b = uvec2(f);
+            vec2 a = f - vec2(b);
+            uint o = b.y * (LIP_CELLS_X + 1u) + b.x, up = LIP_CELLS_X + 1u;
+            near_glow = screenGlow(centre, mix(mix(screen_own[o], screen_own[o + 1u], a.x), mix(screen_own[o + up], screen_own[o + up + 1u], a.x), a.y));
+        }
+        for (uint k = 0u; k < LIP_NEAR; k++) {
+            vec4 t = lip_t[i * LIP_RECORD + LIP_NODES + k];
+            if (t.w <= 0.0) continue;
+            vec2 at = centre - NEAR_HALF + (vec2(k % LIP_NEAR_SIDE, k / LIP_NEAR_SIDE) + 0.5) * near_cell;
+            vec3 c = max(bandsToLight(mapRead(EM_OFF, EM_W, EM_H, at / g.maps.xy * 0.5 + 0.5, false)), vec3(0.0));
+            c += near_glow;
+            sum[0] += t * c.x; sum[1] += t * c.y; sum[2] += t * c.z;
+        }
+        for (uint ch = 0u; ch < 3u; ch++) lip_now[i * 3u + ch] = sum[ch] * g.stage.w * LIP_SCREEN_SHARE;
+        return;
+    }
+    if (pc.mode == 5u) {
+        // The screen's light on the walls.
+        if (g.room2.x < 0.5 || i >= WALL_CELLS) return;
+        vec3 sum = vec3(0.0);
+        for (uint k = 0u; k < SCREEN_NODES; k++) sum += wall_t[i * SCREEN_NODES + k] * screen_cells[k].xyz;
+        wall_now[i * 2u] = vec4(sum * g.stage.w, 0.0);
+        return;
+    }
+    if (pc.mode == 6u) {
+        // Each wall's average: light from the room in xyz, then from the screen, each
+        // already reflected, for whatever only needs the wall as a whole.
+        if (g.room2.x < 0.5 || i >= 5u) return;
+        vec3 own = vec3(0.0), scr = vec3(0.0);
+        for (uint y = 1u; y < WALL_V; y += 4u) {
+            for (uint x = 2u; x < WALL_U; x += 6u) {
+                uint id = i * WALL_U * WALL_V + y * WALL_U + x, wall;
+                vec3 s;
+                own += wallLight(wallPoint(id, wall), i, s);
+                scr += s;
+            }
+        }
+        const float N_ = float(((WALL_V - 1u) / 4u + 1u) * ((WALL_U - 3u) / 6u + 1u));
+        wall_mean[i] = vec4(own * WALL_ALBEDO / N_, 0.0);
+        wall_mean[i + 5u] = vec4(scr * WALL_ALBEDO / N_, 0.0);
+        return;
+    }
+    if (pc.mode == 7u) {
+        // After the plane's grid, which it reads: one value for the whole frame.
+        if (i == 0u) plane_rough[GRID * GRID] = vec4(roomLobe(), 0.0);
+        return;
+    }
+    if (pc.mode == 1u) {
+        if (i >= GRID * GRID) return;
+        vec3 sum = vec3(0.0);
+        for (uint k = 0u; k < SCREEN_NODES; k++) sum += plane_t[i * SCREEN_NODES + k] * screen_cells[k].xyz;
+        vec3 light = sum * g.stage.w;
+        // The screen's light coming back down from the walls.
+        if (g.room2.x > 0.5) {
+            vec4 w = plane_walls[i];
+            light += (w.x * wall_mean[5].xyz + w.y * wall_mean[6].xyz + w.z * wall_mean[7].xyz + w.w * wall_mean[8].xyz);
+            // What a point on the floor sees above the walls is the ceiling.
+            if (g.light.x != 1.0) light += max(1.0 - w.x - w.y - w.z - w.w, 0.0) * wall_mean[9].xyz;
+        }
+        plane_now[i * 2u] = vec4(light, 0.0);
+        // The same sum `envLook` makes for a point of the plane, here once per grid point.
+        vec4 own = plane_now[i * 2u + 1u];
+        vec2 xz = gridPos(uvec2(i % GRID, i / GRID));
+        vec3 L; float reach;
+        vec3 power = lightFrom(vec3(xz.x, g.stage.x, xz.y), L, reach);
+        plane_rough[i] = vec4(g.own_floor.xyz * (own.xyz * g.light.y + power * g.light.y * max(L.y, 0.0) * own.w) + onFloor(light), 0.0);
+        return;
+    }
+    if (i >= uint(g.pass1.z)) return;
+    uint base = i * VERT_STEP, far_side = GROUP_NODES + 1u;
+    if (vert_t[base + far_side + GROUP_NODES] > vert_t[base + GROUP_NODES]) base += far_side;
+    vec3 sum = vec3(0.0);
+    for (uint k = 0u; k < GROUP_NODES; k++) sum += vert_t[base + k] * screen_cells[SCREEN_NODES + k].xyz;
+    vert_light[i * 2u] = vec4(sum * g.albedo.xyz * g.stage.w, 0.0);
+}

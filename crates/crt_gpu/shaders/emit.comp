@@ -1,0 +1,184 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Direct light. Every excited phosphor volume fires a ray from inside itself, out
+// through the glass to the camera, and lands on the film as its own soft shape.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(dots.length())) return;
+    float light = dot_state[i * 4u];
+    // Close up a slot is drawn by the camera pass from its 50 ms average, so a slot that is
+    // dark this frame but was lit still needs its shape written.
+    float avg = light_avg[i].x;
+    if (light <= 0.0 && avg <= 0.0) return;
+    Dot d = dots[i];
+    if (d.hu <= 0.0) return;
+    vec2 place = vec2(d.cx, d.cy) + dot_shown[i];
+    vec3 c = vec3(place, zIn(place));
+    // Skip volumes whose shape can't reach the film.
+    float dist = length(c - g.cam_pos.xyz);
+    // Too faint to register on the film at all: stop before the costly part.
+    if (max(light, avg) * FILM_FIX < 0.5 * PI * g.glass.y * g.glass.y * dist * dist) return;
+    float px_per_m = g.cam_pos.w / dist;
+    // The part of the cell the beamlets lit: all of the stripe's width, and the height
+    // of the slot, or less when the scan line only crossed part of it.
+    float lit_u = min(d.hu, g.mask.z * 1.06), lit_v = min(d.hv, g.mask.w * 1.06);
+    // The rows of each column are half a row apart. Top and bottom stop at one height, so that
+    // the picture's edge is a straight line.
+    float over_y = abs(c.y) + lit_v - (g.screen_edge.y - BLACK_BORDER);
+    if (over_y > 0.0) {
+        if (over_y >= 2.0 * lit_v) return;
+        c.y -= sign(c.y) * over_y * 0.5;
+        lit_v -= over_y * 0.5;
+    }
+    vec2 pc; float cc;
+    if (!project(c, pc, cc)) return;
+    float margin = 32.0 + 2.0 * max(lit_u, lit_v) * px_per_m;
+    if (pc.x < -margin || pc.y < -margin || pc.x > g.cam_right.w + margin || pc.y > g.cam_up.w + margin) return;
+
+    vec3 u, v, n;
+    dotFrame(c, u, v, n);
+    vec4 band_a = vec4(1.0), band_b = vec4(1.0);
+    if (inShapeBox(c.xy)) {
+        vec4 m = dot_lit[i * 3u];
+        if (m.z > 0.0) {
+            band_a = dot_lit[i * 3u + 1u];
+            band_b = dot_lit[i * 3u + 2u];
+            vec2 mid = (m.xy * 2.0 - 1.0) * vec2(d.hu, d.hv);
+            vec2 var = max(m.zw - m.xy * m.xy, vec2(0.0));
+            lit_u = clamp(sqrt(3.0 * var.x) * 2.0 * d.hu, 2.0e-6, d.hu);
+            lit_v = clamp(sqrt(3.0 * var.y) * 2.0 * d.hv, 2.0e-6, d.hv);
+            c += u * mid.x + v * mid.y;
+            // The picture doesn't stop at the tie bars: from one slot to the next along a stripe
+            // the light runs on, so each slot fades towards the brighter of its neighbours.
+            uint next = uint(g.mask2.z) * 3u;
+            float above = i + next < uint(dots.length()) ? dot_state[(i + next) * 4u] : light;
+            float below_ = i >= next ? dot_state[(i - next) * 4u] : light;
+            float tilt = clamp((above - below_) / max(2.0 * light, 1e-20) * 0.74, -1.0, 1.0);
+            for (uint b = 0u; b < 8u; b++) {
+                float gain = 1.0 + tilt * ((float(b) + 0.5) / 4.0 - 1.0);
+                if (b < 4u) band_a[b] *= gain; else band_b[b - 4u] *= gain;
+            }
+        }
+    }
+    vec3 Q; float l1, l2, cos_a, trans;
+    if (!solveExit(c, Q, l1, l2, cos_a, trans)) return;
+    vec3 to_cam = (g.cam_pos.xyz - Q) / l2;
+    // The camera pass cuts the light off at the cabinet pixel by pixel. Only the X-ray
+    // view draws over the cabinet, so only it needs each volume tested here.
+    if (g.frame.w > 0.5) {
+        atomicAdd(rays[3], 1u);
+        if (occluded(Q + to_cam * 1e-5, to_cam, l2, M_BEZEL)) return;
+    }
+    vec2 px, pu, pv;
+    if (!project(Q, px, cc)) return;
+    if (g.feat2.y > 0.5) {
+        // Close up each edge of the patch is followed through the glass on its own. The
+        // glass is not thin next to the camera's distance here, so an edge measured at
+        // the glass's surface would come out too large.
+        vec3 Qu, Qv; float a0, a1, a2, a3;
+        if (!solveExit(c + u * lit_u, Qu, a0, a1, a2, a3) || !solveExit(c + v * lit_v, Qv, a0, a1, a2, a3)) return;
+        if (!project(Qu, pu, cc) || !project(Qv, pv, cc)) return;
+    } else if (!project(Q + u * lit_u, pu, cc) || !project(Q + v * lit_v, pv, cc)) return;
+
+    // Soft edge of the shape on the film: at a distance just enough to hide the pixel
+    // grid, as the moire is drawn on its own in camera.comp. Up close the sides are the black matrix, which is sharp, and the ends are
+    // the sloped edge of the beamlet.
+    float triad = g.mask.x * px_per_m;
+    float near = clamp((triad - 2.2) / 2.3, 0.0, 1.0);
+    float soft = max(mix(1.75, 0.8, near * near * (3.0 - 2.0 * near)), 3.0e-6 * px_per_m);
+    float gap = g.mask2.x * qFactor(c.xy);
+    float soft_v = max(1.5 * g.spot.z * gap / -g.yoke.x, g.misc.y) * px_per_m;
+    float ior = g.glass.y, apparent = l2 + l1 / ior;
+    float val = light * cos_a * trans * exp(-g.glass.z * l1) / (PI * ior * ior * apparent * apparent);
+    // Glow round a bright slot (see slotGlow in camera.comp). Up close the camera pass
+    // gathers it spread out. Once its blur is under a pixel it lands on the slot itself,
+    // so here it is added to the slot's own light, with the same brightness test.
+    if (g.matte.y > 0.0) {
+        float spread = smoothstep(0.6, 1.6, 0.9 * g.mask.z * px_per_m);
+        // The camera pass judges the spread at each pixel, where the glass's slant and thickness
+        // make it a little larger than here, so the slot's glow is written from half the blur at
+        // which the camera starts to draw it.
+        if (0.9 * g.mask.z * px_per_m > 0.3) {
+            // The glow the camera pass gathers spread out (slotGlow in camera.comp), worked out
+            // once per slot here instead of at every pixel around it: where the lit part sits,
+            // its size, and each of its eight bands' glow, from the light the eye holds. The
+            // pixel then only blurs the bands. The glass's transmission is the slot's own, along
+            // its ray to the camera, where the pixel used its own: they differ by a hair.
+            float glow_light = light_avg[i].x;
+            float hu = min(d.hu, g.mask.z * 1.06), hv = min(d.hv, g.mask.w * 1.06);
+            vec2 mid = vec2(0.0);
+            float lu = hu, lv = hv;
+            vec4 ga = vec4(1.0), gb = vec4(1.0);
+            vec4 m = dot_lit[i * 3u];
+            if (m.z > 0.0 && inShapeBox(vec2(d.cx, d.cy))) {
+                ga = dot_lit[i * 3u + 1u];
+                gb = dot_lit[i * 3u + 2u];
+                mid = (m.xy * 2.0 - 1.0) * vec2(d.hu, d.hv);
+                vec2 var = max(m.zw - m.xy * m.xy, vec2(0.0));
+                lu = clamp(sqrt(3.0 * var.x) * 2.0 * d.hu, 2.0e-6, hu);
+                lv = clamp(sqrt(3.0 * var.y) * 2.0 * d.hv, 2.0e-6, hv);
+            }
+            float n2 = ior * ior, lsum = max(g.lm.x + g.lm.y + g.lm.z, 1e-20);
+            float bh = lv / 8.0;
+            float per_band = glow_light * trans * exp(-g.glass.z * l1) / (PI * n2 * 4.0 * lu * bh) / (3.0 * max(g.lm[d.color] / lsum, 1e-3)) / 8.0;
+            float k = glow_light / (4.0 * lu * lv);
+            vec4 lo4 = min(ga, gb), hi4 = max(ga, gb);
+            float lo = min(min(lo4.x, lo4.y), min(lo4.z, lo4.w)), hi = max(max(hi4.x, hi4.y), max(hi4.z, hi4.w));
+            bool alike = hi - lo < 0.02 * hi;
+            vec4 ca = vec4(0.0), cb = vec4(0.0);
+            if (alike) {
+                float w = 0.5 * (lo + hi);
+                ca.x = k * w * glowShare(per_band * w);
+            } else {
+                for (uint b = 0u; b < 8u; b++) {
+                    float w = b < 4u ? ga[b] : gb[b - 4u];
+                    float c_ = w > 0.0 ? k * w * glowShare(per_band * w) * 0.5 : 0.0;
+                    if (b < 4u) ca[b] = c_; else cb[b - 4u] = c_;
+                }
+            }
+            uint o = i * 4u;
+            glow_rec[o] = vec4(vec2(d.cx, d.cy) + dot_shown[i] + mid, lu, lv);
+            glow_rec[o + 1u] = ca;
+            glow_rec[o + 2u] = cb;
+            glow_rec[o + 3u] = vec4(g.frame.z, alike ? 1.0 : 0.0, 0.0, hu);
+        }
+        if (spread < 1.0) {
+            float lum_share = g.lm[d.color] / max(g.lm.x + g.lm.y + g.lm.z, 1e-20);
+            float glow_light = light_avg[i].x;
+            // Band by band over the lit part, as slotGlow does: a dark band adds no glow.
+            float per_band = glow_light * trans * exp(-g.glass.z * l1) / (PI * ior * ior * 4.0 * lit_u * lit_v) / (3.0 * max(lum_share, 1e-3));
+            float glow_part = 0.0;
+            for (uint b = 0u; b < 8u; b++) {
+                float w = b < 4u ? band_a[b] : band_b[b - 4u];
+                glow_part += w / 8.0 * glowShare(per_band * w);
+            }
+            val *= 1.0 + (1.0 - spread) * g.matte.y * glow_part * glow_light / max(light, 1e-20);
+        }
+    }
+    // A slot more than about 8 pixels across each way is not drawn onto the film: its cost
+    // would grow with the square of the zoom (a few hundred thousand pixels a slot, very
+    // close up). Its shape is written here instead and the camera pass draws it, one pixel
+    // at a time, from where that pixel's ray meets the phosphor (`bigSlots` in camera.comp),
+    // so the cost stays one small sum per pixel at any zoom. Between 8 and 12 pixels the two
+    // share the light, so nothing jumps.
+    vec2 du = pu - px, dv = pv - px;
+    float big = g.frame.w < 0.5 ? smoothstep(8.0, 12.0, min(length(du), length(dv))) : 0.0;
+    if (big > 0.0) {
+        float f = g.cam_pos.w;
+        vec2 cp = (px - 0.5 * vec2(g.cam_right.w, g.cam_up.w)) / f;
+        float omega = pow(1.0 + dot(cp, cp), -1.5) / (f * f);
+        float det = max(abs(du.x * dv.y - dv.x * du.y), 1e-6);
+        // Radiance per unit of the slot's light: the film's value spread over the shape.
+        float per_light = cos_a * trans * exp(-g.glass.z * l1) / (PI * ior * ior * apparent * apparent) / (4.0 * det * omega);
+        uint o = i * 4u;
+        big_slots[o] = vec4(c.xy, lit_u * length(u.xy), lit_v * length(v.xy));
+        big_slots[o + 1u] = band_a;
+        big_slots[o + 2u] = band_b;
+        big_slots[o + 3u] = vec4(per_light * big, g.frame.z, soft_v / px_per_m, 0.0);
+        val *= 1.0 - big;
+    }
+    if (val > 0.0) splatShape(px, du, dv, soft, soft_v, d.color, val, vec2(lit_u, lit_v), c.xy, band_a, band_b);
+}

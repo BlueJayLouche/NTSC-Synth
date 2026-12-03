@@ -1,0 +1,17 @@
+[package]
+name = "crt_gpu"
+version.workspace = true
+edition.workspace = true
+description = "Vulkan ray query renderer for crt_core."
+license = "Unlicense"
+publish = false
+
+[dependencies]
+crt_audio = { path = "../crt_audio" }
+crt_core = { path = "../crt_core" }
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+glam.workspace = true
+bytemuck.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"] }

@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The head's filter for every separate arrival, on the GPU. Each arrival is added into the four
+// early responses through the head's measured response at its direction, with the band gains it
+// came in with. A share of the arrivals go each frame: a whole new set is ready every third
+// frame, or every sixth if it takes too long. Weak arrivals use only the middle of the filter, where nearly all of it is.
+#include "common.glsl"
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+// Matches renderer.rs and crt_audio::hrtf.
+const uint IMAGES = 2254u, POINTS = 960u, PATHS = 6144u, CELLS = 7680u, EDGES = 24u, LEAKS = 64u;
+const int TAPS = 192, LEN = 8192, LOOKUP = 32;
+const float SCALE = 67108864.0;
+
+uint speakerOf(uint i) {
+    if (i < IMAGES) return i * 2u / IMAGES;
+    i -= IMAGES;
+    if (i < POINTS) return i * 2u / POINTS;
+    i -= POINTS;
+    if (i < PATHS) return i * 2u / PATHS;
+    i -= PATHS;
+    if (i < CELLS) return i * 2u / CELLS;
+    i -= CELLS;
+    if (i < EDGES) return i * 2u / EDGES;
+    return (i - EDGES) * 2u / LEAKS;
+}
+
+// The nearest measured direction, from a table over the faces of a cube.
+int nearest(vec3 v) {
+    vec3 a = abs(v);
+    int face;
+    vec2 uv;
+    if (a.x >= a.y && a.x >= a.z) { face = v.x > 0.0 ? 0 : 1; uv = v.yz / a.x; }
+    else if (a.y >= a.z) { face = v.y > 0.0 ? 2 : 3; uv = v.xz / a.y; }
+    else { face = v.z > 0.0 ? 4 : 5; uv = v.xy / a.z; }
+    ivec2 c = clamp(ivec2((uv * 0.5 + 0.5) * float(LOOKUP)), ivec2(0), ivec2(LOOKUP - 1));
+    return int(head_lookup[(face * LOOKUP + c.y) * LOOKUP + c.x]);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= IMAGES + POINTS + PATHS + CELLS + EDGES + LEAKS || (i + (pc.mode & 255u)) % (pc.mode >> 8) != 0u) return;
+    vec4 a = sound_images[i * 3u];
+    if (a.w <= 0.0) return;
+    vec4 e0 = max(sound_images[i * 3u + 1u], vec4(0.0)), e1 = max(sound_images[i * 3u + 2u], vec4(0.0));
+    vec4 gains = sqrt(vec4((e0.x + e0.y + e0.z) / 3.0, (e0.w + e1.x) * 0.5, (e1.y + e1.z) * 0.5, e1.w)) / a.w;
+    float most = max(max(gains.x, gains.y), max(gains.z, gains.w));
+    if (most < 1e-4) return;
+    // Diffuse sound has no shared sign. Mirror reflections do.
+    if (i >= IMAGES && (pcg(i) & 1u) != 0u) gains = -gains;
+    vec3 f = g.sound3.xyz, right = g.sound1.xyz, up = normalize(cross(right, f));
+    int d = nearest(vec3(dot(a.xyz, f), -dot(a.xyz, right), dot(a.xyz, up)));
+    // All arrivals move together with the direct sound's held travel time.
+    int start = int(round((a.w + g.wave[8].w) / 343.0 * g.wave[9].x - g.wave[9].y)) - 64;
+    int first = most < 0.01 ? 32 : 0, last = most < 0.01 ? 128 : TAPS;
+    uint speaker = speakerOf(i);
+    for (uint ear = 0u; ear < 2u; ear++) {
+        int base = (d * 2 + int(ear)) * 4 * TAPS;
+        int pair = int(speaker * 2u + ear) * LEN;
+        for (int n = first; n < last; n++) {
+            int at = start + n;
+            if (at < 0 || at >= LEN) continue;
+            float v = gains.x * head_table[base + n] + gains.y * head_table[base + TAPS + n]
+                    + gains.z * head_table[base + 2 * TAPS + n] + gains.w * head_table[base + 3 * TAPS + n];
+            atomicAdd(early_ir[pair + at], int(v * SCALE));
+        }
+    }
+}

@@ -1,0 +1,51 @@
+{
+  "logo_50": {
+    "width_over_height": 1.15,
+    "stem": 0.2,
+    "band": 0.32,
+    "stem_end_radius": "stem / 2",
+    "step_corner_radius": 0.06,
+    "steps_IRE": {
+      "W": 75.0,
+      "Yl": 66.5,
+      "Cy": 52.6,
+      "G": 44.0,
+      "Mg": 31.0,
+      "R": 22.4,
+      "B": 8.6
+    },
+    "colours": {
+      "W": "#FFFFFF",
+      "Yl": "#F5DC00",
+      "Cy": "#00D3E6",
+      "G": "#19C94A",
+      "Mg": "#E040E8",
+      "R": "#FF3B3B",
+      "B": "#2F5CFF"
+    }
+  },
+  "lockup_74": {
+    "N_height": "cap height of Inter Display Black",
+    "TSC": "Inter Display Black #FFFFFF",
+    "Synth": "Inter Display Bold #8E8E9A",
+    "N_to_T_gap": "1.6 x Inter Display Black N-T spacing",
+    "word_space": "Inter Display Black space"
+  },
+  "app_icon": {
+    "plate": "#101014",
+    "plate_shape": "superellipse n=5, full 256 canvas",
+    "logo_padding": 0.2,
+    "ico_sizes": [
+      16,
+      20,
+      24,
+      32,
+      40,
+      48,
+      64,
+      96,
+      128,
+      256
+    ]
+  }
+}

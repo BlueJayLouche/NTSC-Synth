@@ -1,0 +1,504 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The electron gun, yoke and mask.
+// Each analog sample fires five electron paths per gun through the yoke. The
+// centre path gives the landing point and arrival direction, the four marginal
+// paths measure the true spot shape at that point of the raster. The beam then
+// reaches the mask, and the charge passing each open slot is added up there,
+// ready for land.comp. By default this pass fires no rays, so busy pictures cost the
+// same. The one exception is the X-ray view's stop on the mask.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+// Mode 1 measures the spot shape at every eighth sample. Mode 0 is the main pass.
+// base: the first sample of this chunk; long passes run in chunks so other work can run between.
+layout(push_constant) uniform Push { uint mode; uint base; } pc;
+const uint SPOT_STRIDE = 8u;
+
+// Thickness of the mask's steel.
+const float MASK_STEEL = 1.5e-4;
+// Field at the mask from which the picture is worked out finer than one run of samples.
+const float MAGNET_FINE = 1.5e-5;
+// Dots a frame for the X-ray view, across all rays.
+const float XRAY_DOTS = 4.0e6;
+
+vec3 fieldB(vec3 at, float bh, float bv) {
+    // The yoke as it sits now, which may be off its factory position.
+    vec2 r = at.xy - g.yoke4.xy;
+    float x = g.yoke4.z * r.x + g.yoke4.w * r.y, y = g.yoke4.z * r.y - g.yoke4.w * r.x;
+    float kh = g.yoke.z, kv = g.yoke.w;
+    vec3 b;
+    if (g.yoke3.x > 0.5) {
+        float f = clamp((at.z - g.yoke2.x) / (g.yoke2.y - g.yoke2.x), 0.0, 1.0) * 47.0;
+        int i = min(int(f), 46);
+        vec4 t = mix(g.wind[i], g.wind[i + 1], f - float(i));
+        float qh = t.z + kh * t.w, qv = t.z + kv * t.w;
+        b = vec3(bh * qh * 2.0 * x * y - bv * (t.x + qv * (y * y - x * x)),
+                 bh * (t.x + qh * (x * x - y * y)) - bv * qv * 2.0 * x * y,
+                 t.y * (bh * y - bv * x));
+    } else {
+        float w = g.yoke.y;
+        float u = (at.z - g.yoke.x) / w;
+        // One exponential serves the sech and the tanh, on the hottest line of this pass.
+        float e = exp(u), ei = 1.0 / e, sum = e + ei;
+        float sech = 2.0 / sum;
+        float s = sech * sech;
+        float ds = -2.0 / w * s * (e - ei) / sum;
+        b = vec3(s * (bh * kh * 2.0 * x * y - bv * (1.0 + kv * (y * y - x * x))),
+                 s * (bh * (1.0 + kh * (x * x - y * y)) - bv * kv * 2.0 * x * y),
+                 ds * (bh * y - bv * x));
+    }
+    return vec3(g.yoke4.z * b.x - g.yoke4.w * b.y, g.yoke4.w * b.x + g.yoke4.z * b.y, b.z);
+}
+
+// Relativistic Boris integration from the yoke entrance to its exit.
+void fly(vec3 start, vec3 dir, float bh, float bv, float speed, float gam,
+         out vec3 pos, out vec3 d_out) {
+    vec3 p = start + dir * ((g.yoke2.x - start.z) / dir.z);
+    vec3 v = dir;  // In units of speed, only the direction changes in a magnetic field.
+    int steps = int(g.yoke2.w);
+    float dz = (g.yoke2.y - g.yoke2.x) / float(steps);
+    float hdt = 0.5 * ELECTRON_QM / gam * dz / speed;
+    for (int i = 0; i < steps; i++) {
+        p += v * (0.5 * dz);
+        vec3 t = (fieldB(p, bh, bv) + g.earth.xyz) * hdt;
+        vec3 s = t * (2.0 / (1.0 + dot(t, t)));
+        v += cross(v + cross(v, t), s);
+        p += v * (0.5 * dz);
+    }
+    pos = p;
+    d_out = normalize(v);
+}
+
+// Share of a unit Gaussian below x. Logistic fit, good to about 1%.
+float below(float x) { return 1.0 / (1.0 + exp(-1.702 * x)); }
+
+// How far a beam arriving at a point is off the direction the screen was exposed with.
+// Stray fields, EHT sag and doming all show up here as purity errors.
+vec3 landingError(vec3 at, vec3 arrive, uint gun, int col) {
+    float px = g.mask.x, py = g.mask.y, cols = g.mask2.z, rows = g.mask2.w;
+    int c0 = clamp(col, 2, int(cols) - 3);
+    float st = (g.aim.w > 0.5 && (c0 & 1) == 1) ? 0.5 : 0.0;
+    int r0 = clamp(int(round(at.y / py + rows * 0.5 - 0.5 - st)), 1, int(rows) - 2);
+    vec3 i0 = idealDir(c0, r0, gun, st);
+    vec3 dx = (idealDir(c0 + 2, r0, gun, st) - idealDir(c0 - 2, r0, gun, st)) / (4.0 * px);
+    vec3 dy = (idealDir(c0, r0 + 1, gun, st) - idealDir(c0, r0 - 1, gun, st)) / (2.0 * py);
+    vec2 off = at.xy - slotPos(c0, r0, st);
+    return arrive - (i0 + dx * off.x + dy * off.y);
+}
+
+// Tilts the drift direction so a straight chord lands where the curved path
+// through a stray field would. Half the total bend gives the exact chord.
+vec3 chord(vec3 pos, vec3 dir, float speed, float gam, out vec3 arrival) {
+    vec3 m = onMask(pos, dir);
+    float d = length(m - pos);
+    vec3 bend = cross(dir, g.earth.xyz) * (ELECTRON_QM / gam * d / speed);
+    arrival = normalize(dir + bend);
+    return normalize(dir + 0.5 * bend);
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x + pc.base;
+    uint si = pc.mode == 1u ? id / 3u * SPOT_STRIDE : id / 3u, gun = id % 3u;
+    if (si >= uint(g.motion.w)) return;
+    BeamSample s = samples[si];
+    float cur = gun == 0u ? s.ir : (gun == 1u ? s.ig : s.ib);
+    if (cur < 1e-8 && pc.mode == 0u) return;
+
+    float gam = 1.0 + s.kv / 510.99895;
+    float speed = C_LIGHT * sqrt(1.0 - 1.0 / (gam * gam));
+    float sign_g = float(gun) - 1.0;
+    float rel = cur / g.spot.w;
+
+    // Central electron, aimed at the convergence point.
+    vec3 lens = vec3(g.gunx[gun], 0.0, g.yoke2.z);
+    vec3 aim = vec3(0.0, 0.0, g.aim.x);
+    vec3 d0 = normalize(aim - lens);
+    vec3 e_pos, e_dir;
+    fly(lens, d0, s.bh, s.bv, speed, gam, e_pos, e_dir);
+    vec2 kick = (gun == 0u ? vec2(s.krx, s.kry) : gun == 2u ? vec2(s.kbx, s.kby) : vec2(0.0)) + g.conv.xy * sign_g;
+    e_dir = normalize(e_dir + vec3(kick, 0.0));
+    vec3 exit_pos = e_pos, exit_dir = e_dir;
+    vec3 e_arrive;
+    if (pc.mode == 0u && g.mag1.x > 0.5) {
+        driftTo(e_pos, e_dir, speed, gam, g.earth.xyz, true);
+        e_arrive = e_dir;
+    } else {
+        e_dir = chord(e_pos, e_dir, speed, gam, e_arrive);
+    }
+    // A beam thrown past the mask, or curled back, ends on the funnel's graphite coating
+    // instead of on the screen. It gives no light.
+    vec2 mask_half = 0.5 * vec2(g.mask.x * g.mask2.z, g.mask.y * g.mask2.w);
+    bool lost = e_dir.z < 0.05;
+    vec3 land = lost ? e_pos + e_dir : onMask(e_pos, e_dir);
+    lost = lost || abs(land.x) > mask_half.x || abs(land.y) > mask_half.y;
+    if (lost && pc.mode == 1u) { spot_j[id] = vec4(0.0); spot_land[id] = vec4(0.0); return; }
+
+    // Lens matrix. At full dynamic focus the gun follows the factory table, which
+    // images it to a point anywhere on the screen.
+    float l0 = length(aim - lens);
+    float k_axis = 1.0 / l0, dyn = g.focus.y;
+    float k_static = 1.0 / (l0 * g.focus.x);
+    vec2 row_x = vec2(k_static, 0.0) + dyn * (vec2(s.fxx, s.fxy) - vec2(k_axis, 0.0));
+    vec2 row_y = vec2(0.0, k_static) + dyn * (vec2(s.fyx, s.fyy) - vec2(0.0, k_axis));
+
+    // Marginal electrons one lens sigma off the axis, measuring the spot. The spot
+    // changes slowly along a line, so this runs at every eighth sample and the
+    // samples between read it back.
+    float ls = g.spot.z * sqrt(1.0 + rel);
+    vec2 jx, jy;
+    if (pc.mode == 1u) {
+        jx = vec2(0.0); jy = vec2(0.0);
+        for (int m = 0; m < 4; m++) {
+            vec2 off = (m == 0 ? vec2(1, 0) : m == 1 ? vec2(-1, 0) : m == 2 ? vec2(0, 1) : vec2(0, -1)) * g.spot.z;
+            vec3 st = lens + vec3(off, 0.0);
+            vec3 p, d;
+            fly(st, normalize(d0 - vec3(dot(row_x, off), dot(row_y, off), 0.0)), s.bh, s.bv, speed, gam, p, d);
+            d = normalize(d + vec3(kick, 0.0));
+            vec2 l = onMask(p, d).xy - land.xy;
+            if (m < 2) jx += l * (m == 0 ? 0.5 : -0.5);
+            else jy += l * (m == 2 ? 0.5 : -0.5);
+        }
+        spot_j[id] = vec4(jx, jy);
+        spot_land[id] = vec4(land.xy, s.bh, 1.0);
+        return;
+    } else {
+        uint k = si / SPOT_STRIDE, next = (k + 1u) * SPOT_STRIDE;
+        vec4 j = spot_j[k * 3u + gun];
+        // Only measurements from this stretch of the line count. With the flyback hidden, the
+        // one before the first samples of a line is at the far end of the line above, where
+        // the spot leans the other way, and in the corners that shows as lines in the picture.
+        float close_by = 0.3 * abs(g.aim.y);
+        bool before = abs(samples[k * SPOT_STRIDE].bh - s.bh) < close_by;
+        bool after = next < uint(g.motion.w) && abs(samples[next].bh - s.bh) < close_by;
+        if (before && after) j = mix(j, spot_j[(k + 1u) * 3u + gun], float(si % SPOT_STRIDE) / float(SPOT_STRIDE));
+        else if (after) j = spot_j[(k + 1u) * 3u + gun];
+        float grow = ls / g.spot.z;
+        jx = j.xy * grow;
+        jy = j.zw * grow;
+    }
+
+    // Spot covariance on the mask: cathode image, defocus and astigmatism from
+    // the marginal paths, plus the beam's travel during this analog sample.
+    float sig = g.spot.x * (1.0 + g.spot.y * pow(rel, 0.75));
+    float cxx = sig * sig + jx.x * jx.x + jy.x * jy.x;
+    float cyy = sig * sig + jx.y * jx.y + jy.y * jy.y;
+    float cxy = jx.x * jx.y + jy.x * jy.y;
+    // Slot size folded into the spot: gives each slot the charge over its whole
+    // area instead of one point sample, so the image has no shot noise.
+    cxx += g.mask.z * g.mask.z / 3.0;
+    cyy += g.mask.w * g.mask.w / 3.0;
+    // The beam travels along the line while it lands, so its charge lays down as a
+    // strip, the spot's shape stretched along x. Strips from one sample to the next
+    // butt together, so steady areas stay even however samples are gathered.
+    float whole_reach = 0.5 * max(g.motion.y * s.run, s.sweep);
+    // The strip is as long as the beam really travels on the mask during this entry's
+    // samples, so strips butt exactly. The beam's speed across the mask changes over the
+    // screen, and the average travel per sample left gaps or overlaps that, with a spot
+    // narrower than a column, beat against the columns as rings. The travel per unit of
+    // horizontal drive is measured at every eighth sample (mode 1); the drive's change per
+    // raw sample comes from the next entry, over the raw samples between the two entries'
+    // middles (t counts samples through the frame). An entry stands for `run` samples, and
+    // runs change length at every edge in the picture, so the length is per sample times
+    // `run`, not the distance to the next entry.
+    if (s.sweep <= 0.0 && si + 1u < uint(g.motion.w)) {
+        uint k = si / SPOT_STRIDE, next = (k + 1u) * SPOT_STRIDE;
+        vec4 a = spot_land[k * 3u + gun], b = next < uint(g.motion.w) ? spot_land[(k + 1u) * 3u + gun] : vec4(0.0);
+        BeamSample s1 = samples[si + 1u];
+        float step_bh = s1.bh - s.bh, close_by = 0.3 * abs(g.aim.y);
+        float step_n = (s1.t - s.t) * g.frame.x / max(g.motion.x, 1e-12);
+        if (a.w > 0.5 && b.w > 0.5 && abs(b.z - a.z) > 1e-12 && abs(b.z - a.z) < close_by && abs(step_bh) < close_by && step_n > 0.25) {
+            float per_drive = (b.x - a.x) / (b.z - a.z);
+            whole_reach = 0.5 * abs(per_drive * step_bh / step_n) * s.run;
+        }
+    }
+    float slope = cxy / cyy;
+    float sx = sqrt(max(cxx - slope * cxy, 1e-12)), sy = sqrt(cyy);
+
+    vec3 tau = gun == 0u ? g.decay_r.xyz : (gun == 1u ? g.decay_g.xyz : g.decay_b.xyz);
+    float w1 = gun == 0u ? g.decay_r.z : (gun == 1u ? g.decay_g.z : g.decay_b.z);
+    float w2 = gun == 0u ? g.decay_r.w : (gun == 1u ? g.decay_g.w : g.decay_b.w);
+    float age = (1.0 - s.t) * g.frame.x;
+    float x1 = exp(-age / tau.x), x2 = exp(-age / tau.y);
+    // Each line's decay in the eye starts at the moment this sample landed.
+    float x3 = exp(-age / g.lm.w);
+    float held = w1 * eyeShare(g.lm.w, tau.x) * (x3 - x1) + w2 * eyeShare(g.lm.w, tau.y) * (x3 - x2);
+
+    float px = g.mask.x, py = g.mask.y;
+    float cols = g.mask2.z, rows = g.mask2.w;
+    int ry = clamp(int(ceil(2.8 * sy / py)), 1, 7);
+    float passed = 0.0;   // Share of the charge that gets through the slots.
+    float slot_area = 4.0 * g.mask.z * g.mask.w;
+    // The spot before the slot size was folded in, for where inside a slot it falls.
+    float spot_y = sqrt(max(cyy - g.mask.w * g.mask.w / 3.0, 1e-12));
+    vec3 err = vec3(0.0);
+    float through = 1.0;
+
+    // A run of samples is one straight strip of charge. Where a magnet bends the raster
+    // sharply that is too coarse, so each of the run's samples flies on its own.
+    int parts = 1;
+    if (g.mag1.x > 0.5 && s.run > 1.5 && !lost && length(magnetField(land)) > MAGNET_FINE) parts = int(s.run + 0.5);
+    vec3 run_land = land;
+    // What the beam would do with no magnet there.
+    vec3 plain_err = vec3(0.0);
+    if (g.mag1.w > 0.0) {
+        vec3 pp = exit_pos, pd = exit_dir;
+        driftTo(pp, pd, speed, gam, g.earth.xyz, false);
+        if (pd.z >= 0.05) {
+            vec3 pl = onMask(pp, pd);
+            plain_err = landingError(pl, pd, gun, int(round(pl.x / px + cols * 0.5 - 0.5)));
+        }
+    }
+    float exit_reach = length(land - exit_pos);
+    float reach = whole_reach / float(parts);
+    float norm = 1.0 / (sqrt(2.0 * PI) * sy * 2.0 * reach);
+    int rx = clamp(int(ceil((2.8 * sx + reach) / px)), 1, 14);
+    for (int part = 0; part < parts; part++) {
+    if (parts > 1) {
+        e_pos = exit_pos;
+        float along = (float(part) + 0.5) / float(parts) * 2.0 - 1.0;
+        e_dir = normalize(exit_dir + vec3(along * whole_reach / exit_reach, 0.0, 0.0));
+        driftTo(e_pos, e_dir, speed, gam, g.earth.xyz, true);
+        e_arrive = e_dir;
+        if (e_dir.z < 0.05) continue;
+        land = onMask(e_pos, e_dir);
+        if (abs(land.x) > mask_half.x || abs(land.y) > mask_half.y) continue;
+        lost = false;
+    }
+    int col0 = int(round(land.x / px + cols * 0.5 - 0.5));
+    bool shape_here = inShapeBox(land.xy);
+
+    if (!lost) {
+        err = landingError(land, e_arrive, gun, col0);
+        // The mask has thickness, so the steeper a beam comes in compared with the
+        // slot's own direction, the more of the opening the far wall hides. Far enough
+        // off nothing gets through at all.
+        vec2 lean = abs(err.xy) / max(e_arrive.z, 0.05);
+        through = clamp(1.0 - MASK_STEEL * lean.x / (2.0 * g.mask.z), 0.0, 1.0)
+                * clamp(1.0 - MASK_STEEL * lean.y / (2.0 * g.mask.w), 0.0, 1.0);
+        lost = lost || through <= 0.0;
+        // The magnet's own turn is added per slot in land.comp, so here only the rest.
+        if (g.mag1.w > 0.0) err = plain_err;
+    }
+
+    // The slots under the spot share exactly the charge the mask lets through,
+    // so a wide spot in a corner keeps its total brightness. Weights are worked out
+    // once, then scaled by that share.
+    const int MAX_SLOTS = 180;
+    float slot_w[MAX_SLOTS];
+    uint slot_id[MAX_SLOTS];
+    int found = 0;
+    float sum_w = 0.0;
+    float slot_dy[MAX_SLOTS];
+    for (int col = col0 - rx; !lost && col <= col0 + rx; col++) {
+        if (col < 0 || col >= int(cols)) continue;
+        float x = (float(col) - cols * 0.5 + 0.5) * px;
+        float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+        int row0 = int(round(land.y / py + rows * 0.5 - 0.5 - stag));
+        for (int row = row0 - ry; row <= row0 + ry && found < MAX_SLOTS; row++) {
+            if (row < 0 || row >= int(rows)) continue;
+            vec2 d = vec2(x, (float(row) - rows * 0.5 + 0.5 + stag) * py) - land.xy;
+            float dy = d.y / sy, dx = d.x - slope * d.y;
+            if (abs(dy) > 3.0 || abs(dx) > reach + 3.0 * sx) continue;
+            float w = exp(-0.5 * dy * dy) * (below((dx + reach) / sx) - below((dx - reach) / sx)) * norm * slot_area;
+            sum_w += w;
+            slot_w[found] = w;
+            slot_dy[found] = d.y;
+            slot_id[found++] = uint(row) * uint(cols) * 3u + uint(col) * 3u + gun;
+        }
+    }
+    // Even brightness across columns (focus.z). A thin scan line that crosses a column on the
+    // bar between two slots lights only their ends, so that column is dimmer than its
+    // neighbour, whose slot (half a row away) the line crosses in the middle. With this on,
+    // each column gets from the line what it would get on average, whatever the line's place
+    // against its slots: the slots it reaches share it in the same proportions as before, so
+    // the lit parts stay where they are and only their brightness changes. Left out where
+    // the slot list or the mask's top or bottom row cuts a column short.
+    int mid_row = int(round(land.y / py + rows * 0.5 - 0.5));
+    bool evened = g.focus.z > 0.5 && found > 0 && found < MAX_SLOTS && mid_row - ry - 1 >= 0 && mid_row + ry + 1 < int(rows);
+    if (evened) {
+        float col_v[29];
+        for (int c = 0; c < 29; c++) col_v[c] = 0.0;
+        int c_lo = col0 - rx;
+        for (int k = 0; k < found; k++) {
+            int c = clamp(int((slot_id[k] / 3u) % uint(cols)) - c_lo, 0, 28);
+            float t = slot_dy[k] / sy;
+            col_v[c] += exp(-0.5 * t * t);
+        }
+        // A bell curve sampled at the row pitch, averaged over where the line falls.
+        float expect = sqrt(2.0 * PI) * sy / py;
+        sum_w = 0.0;
+        for (int k = 0; k < found; k++) {
+            int c = clamp(int((slot_id[k] / 3u) % uint(cols)) - c_lo, 0, 28);
+            slot_w[k] *= clamp(expect / max(col_v[c], 1e-6), 0.25, 8.0);
+            sum_w += slot_w[k];
+        }
+    }
+
+    // What the slots under this sample would take on average, wherever the sample falls
+    // against the columns. Along the line the strips of one sample after another tile the
+    // line exactly, so each column already gets its whole share from the samples that cross
+    // it. Scaling each sample by what its own strip happens to cover would undo that: with a
+    // thin spot a strip covers one column centre or two depending on where it lands, and as
+    // the spacing of the samples drifts against the columns across the screen, that made
+    // rings in the picture. So only the rows' share, which the strip doesn't tile, is
+    // measured here: a column of each parity (the rows of odd columns are half a row off).
+    float sum_expect = sum_w;
+    if (found > 0 && found < MAX_SLOTS) {
+        float v_sum = 0.0;
+        for (int par = 0; par < 2; par++) {
+            float stag = (g.aim.w > 0.5 && par == 1) ? 0.5 : 0.0;
+            int r0 = int(round(land.y / py + rows * 0.5 - 0.5 - stag));
+            for (int row = r0 - ry; row <= r0 + ry; row++) {
+                if (row < 0 || row >= int(rows)) continue;
+                float t = ((float(row) - rows * 0.5 + 0.5 + stag) * py - land.y) / sy;
+                if (abs(t) <= 3.0) v_sum += exp(-0.5 * t * t);
+            }
+        }
+        // With even brightness across columns every column's rows add up to the average.
+        if (evened) v_sum = 2.0 * sqrt(2.0 * PI) * sy / py;
+        sum_expect = norm * slot_area * reach / px * v_sum;
+    }
+    float share = clamp(slot_area / (px * py) / max(sum_expect, 1e-6), 0.5, 2.0);
+    for (int k = 0; k < found; k++) {
+        float w = slot_w[k] * share * through;
+        passed += w;
+        // The charge waits at this slot. land.comp fires one ray per slot and
+        // gun at the end of the beam pass.
+        float q = w * rel * s.run / float(parts) * DEP_FIX;
+        uint id_ = slot_id[k], base = id_ * 4u, eb = id_ * 3u;
+        // Atomics are the costly part of this loop, so nothing is sent for a share of nothing.
+        uint q0 = uint(q * (w1 * (1.0 - x1) + w2 * (1.0 - x2))), q1 = uint(q * w1 * x1), q2 = uint(q * w2 * x2), q3 = uint(q * max(held, 0.0));
+        if (q0 > 0u) atomicAdd(deposit[base + 0u], q0);
+        if (q1 > 0u) atomicAdd(deposit[base + 1u], q1);
+        if (q2 > 0u) atomicAdd(deposit[base + 2u], q2);
+        if (q3 > 0u) atomicAdd(deposit[base + 3u], q3);
+        slot_err[eb] = err.x; slot_err[eb + 1u] = err.y; slot_err[eb + 2u] = err.z;
+        if (shape_here) {
+            // Up close the slot's height shows: the spot's bell curve only reaches part
+            // of the opening, the part nearest the scan line.
+            float hy = g.mask.w, mu = -slot_dy[k], band = 2.0 * hy / float(LIT_BANDS);
+            float low = below((-hy - mu) / spot_y);
+            float inside = below((hy - mu) / spot_y) - low;
+            // Enough counts that a faint sample's bands keep their shape after rounding.
+            float counts = max(q * 16.0, 1024.0);
+            if (inside > 1e-6 && q >= 0.0625) {
+                for (uint n = 0u; n < LIT_BANDS; n++) {
+                    float high = below((-hy + band * float(n + 1u) - mu) / spot_y);
+                    float e = (high - low) / inside * counts;
+                    low = high;
+                    if (e >= 1.0) atomicAdd(slot_bins[id_ * LIT_BANDS + n], uint(e));
+                }
+            }
+        }
+    }
+    }
+    land = run_land;
+
+    // Whatever did not pass the slots heats the steel.
+    vec2 hv = (land.xy / vec2(px * cols, py * rows) + 0.5) * vec2(HEAT_W - 1, HEAT_H - 1);
+    ivec2 hc = clamp(ivec2(hv + 0.5), ivec2(0), ivec2(HEAT_W - 1, HEAT_H - 1));
+    if (!lost) atomicAdd(heat_dep[hc.y * HEAT_W + hc.x], uint(rel * s.run * max(1.0 - passed, 0.0) * 256.0));
+
+    // X-ray view: this gun's real path, for every sample. Straight to the yoke, the
+    // Boris steps through the field, the drift to the mask, then on through the
+    // slots to the phosphor with the share of the charge the mask let past.
+    if (g.feat3.w > 0.5) {
+        const int MAX_V = 24;
+        vec3 path[MAX_V];
+        int n = 0;
+        path[n++] = vec3(lens.xy, g.cab3.z);  // The cathode.
+        path[n++] = lens;
+        vec3 p = lens + d0 * ((g.yoke2.x - lens.z) / d0.z);
+        vec3 v = d0;
+        path[n++] = p;
+        int steps = min(int(g.yoke2.w), MAX_V - 5);
+        float dz = (g.yoke2.y - g.yoke2.x) / float(steps);
+        float hdt = 0.5 * ELECTRON_QM / gam * dz / speed;
+        for (int i = 0; i < steps; i++) {
+            p += v * (0.5 * dz);
+            vec3 t = (fieldB(p, s.bh, s.bv) + g.earth.xyz) * hdt;
+            vec3 r = t * (2.0 / (1.0 + dot(t, t)));
+            v += cross(v + cross(v, t), r);
+            p += v * (0.5 * dz);
+            path[n++] = p;
+        }
+        // The drift. Rays find the funnel wall, where a stray beam ends.
+        vec3 last = path[n - 1], leg_v = land - last;
+        float leg_len_ = max(length(leg_v), 1e-5), wall_t = leg_len_;
+        atomicAdd(rays[6], 1u);
+        // The tube's own wall is the first thing a ray from inside can meet.
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, M_FUNNEL, last, 1e-5, leg_v / leg_len_, leg_len_);
+        while (rayQueryProceedEXT(q)) {}
+        bool walled = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        if (walled) wall_t = rayQueryGetIntersectionTEXT(q, true);
+        else if (lost) { walled = true; wall_t = 0.0; }
+        path[n++] = walled ? last + leg_v / leg_len_ * wall_t : land;
+        int mask_vertex = n - 1;
+        vec3 hit = land + e_arrive * ((zIn(land.xy) - land.z) / e_arrive.z);
+        hit.z = zIn(hit.xy);
+        // The picture is seen through the thick faceplate, so the beam is drawn up to
+        // where that phosphor's light appears, and it meets the picture from any angle.
+        vec3 seen_at; float l1_, l2_, ca_, tr_;
+        // With the real mask on, each beam stops there unless it finds a slot.
+        float slot_t;
+        bool stopped = walled || lost;
+        if (!stopped && g.feat2.w > 0.5) {
+            atomicAdd(rays[6], 1u);
+            stopped = traceSlot(land - e_dir * 3e-4, e_dir, 6e-4, slot_t) < 0;
+        }
+        if (!stopped) path[n++] = solveExit(hit, seen_at, l1_, l2_, ca_, tr_) ? seen_at : hit;
+
+        // Length on the film, leg by leg. A leg with an end behind the camera is left
+        // out, and the rest of the ray still draws.
+        vec2 film_at[MAX_V];
+        bool front[MAX_V];
+        float legs[MAX_V];
+        float total = 0.0, cc;
+        for (int i = 0; i < n; i++) {
+            front[i] = project(path[i], film_at[i], cc);
+            legs[i] = i > 0 && front[i] && front[i - 1] ? length(film_at[i] - film_at[i - 1]) : 0.0;
+            total += legs[i];
+        }
+        bool seen = true;
+        if (seen && total > 0.5) {
+            // A fixed number of dots a frame is shared between the rays. Few rays
+            // each draw a solid line, many rays together fill the whole sheet.
+            // Their positions follow a low discrepancy sequence, so no ray is
+            // skipped and no stepping appears at any speed or frame rate.
+            float want = min(XRAY_DOTS / (3.0 * g.motion.w), total * 1.5);
+            float jitter = fract(float(si) * 0.7548776662 + float(gun) * 0.5);
+            int dots_n = int(want + fract(float(si) * 0.5698402910));
+            // Light of the whole ray per pixel of line. It thins out as rays
+            // multiply, so the sheet keeps the same overall brightness.
+            float ink = 2.0e-5 * (rel + 0.05) * min(200.0 / g.motion.w, 1.0);
+            // Slowed down, the eye holds older samples for less, so one beam
+            // stands out at its true position instead of several at once.
+            ink *= mix(exp(-(1.0 - s.t) * g.frame.x / g.lm.w), 1.0, g.room.w);
+            float dot_ink = ink * total / max(float(dots_n), 1.0);
+            // A run stands for several samples along the line, so its dots spread over
+            // that length, the most at the far end, and the sheet stays even.
+            vec2 run_end, run_film = vec2(0.0);
+            if (s.run > 1.5 && project(land + vec3(reach, 0.0, 0.0), run_end, cc) && front[mask_vertex]) {
+                run_film = run_end - film_at[mask_vertex];
+            }
+            float gone = 0.0;
+            int leg = 1;
+            float leg_len = legs[1];
+            for (int k = 0; k < dots_n; k++) {
+                float at = (float(k) + jitter) / float(dots_n) * total;
+                while (leg < n - 1 && at > gone + leg_len) {
+                    gone += leg_len;
+                    leg++;
+                    leg_len = legs[leg];
+                }
+                vec2 f = mix(film_at[leg - 1], film_at[leg], clamp((at - gone) / max(leg_len, 1e-5), 0.0, 1.0));
+                f += run_film * (2.0 * fract(float(k) * 0.6180339887 + jitter) - 1.0) * (at / total);
+                ivec2 ip = ivec2(floor(f));
+                if (ip.x < 0 || ip.y < 0 || ip.x >= int(g.cam_right.w) || ip.y >= int(g.cam_up.w)) continue;
+                float e = dot_ink * (leg > mask_vertex && g.feat2.w < 0.5 ? max(passed, 0.2) : 1.0) * FILM_FIX;
+                if (e > 0.5 && e < 4.0e9) atomicAdd(film[uint(ip.y * int(g.cam_right.w) + ip.x) * 3u + gun], uint(e));
+            }
+        }
+    }
+}

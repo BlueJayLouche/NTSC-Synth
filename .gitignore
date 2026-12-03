@@ -1,0 +1,18 @@
+# Build output
+/target/
+/target-*/
+# Executables and bundled tools (they belong in a GitHub Release, not in the repository)
+*.exe
+*.dll
+*.pdb
+# Logs and scratch files the program or tests may write
+*.log
+*.ppm
+/logs/
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

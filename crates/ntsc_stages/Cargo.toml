@@ -1,0 +1,12 @@
+[package]
+name = "ntsc_stages"
+version = "0.1.0"
+edition = "2021"
+description = "NTSC Synth signal-chain stages (cable, CATV, RF, satellite, switcher, TBC, VCR, LaserDisc, filters)"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+ntsc_base = { path = "../ntsc_base" }
+rayon = { workspace = true }
+rustfft = { workspace = true }

@@ -1,0 +1,110 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// What is seen through frosted plastic. A rough surface bends each ray a little, so a
+// thing pressed against the wall stays sharp and a thing far behind it dissolves. The
+// camera marks how far each pixel's light spread; here that picture is reduced to a
+// pyramid and each pixel reads the level that matches. Pixels not behind frost are left
+// out of the pyramid, so what lies outside the case doesn't bleed in.
+//
+// A rough surface's lobe has a sharp middle and long tails (Walter et al. 2007, GGX),
+// so a narrow read is mixed with a wider one. This is a transmission blur: reflections
+// off the plastic are worked out in the camera pass.
+#include "common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant) uniform Push {
+    uint mode;      // 0 down, 1 onto the picture
+    uint src, dst;  // offsets in vec4s
+    uint sw, sh, dw, dh;
+    float amount;
+} pc;
+
+vec4 texel(uint off, int w, int h, ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(w - 1, h - 1));
+    return frost[off + uint(p.y * w + p.x)];
+}
+
+vec4 bilinear(uint off, int w, int h, vec2 uv) {
+    vec2 f = uv * vec2(w, h) - 0.5;
+    ivec2 i = ivec2(floor(f));
+    vec2 a = f - vec2(i);
+    return mix(mix(texel(off, w, h, i), texel(off, w, h, i + ivec2(1, 0)), a.x),
+               mix(texel(off, w, h, i + ivec2(0, 1)), texel(off, w, h, i + ivec2(1, 1)), a.x), a.y);
+}
+
+// Four reads half a texel apart, which hides the grid of the coarse levels.
+vec4 tent(int level, vec2 uv) {
+    int w = max(int(pc.dw) >> level, 2), h = max(int(pc.dh) >> level, 2);
+    uint off = g.frost_off[level / 4][level % 4];
+    vec2 t = 0.5 / vec2(w, h);
+    return 0.25 * (bilinear(off, w, h, uv + vec2(t.x, t.y)) + bilinear(off, w, h, uv + vec2(-t.x, t.y))
+                 + bilinear(off, w, h, uv + vec2(t.x, -t.y)) + bilinear(off, w, h, uv + vec2(-t.x, -t.y)));
+}
+
+vec4 lookup(vec2 uv, float level) {
+    level = clamp(level, 0.0, float(FROST_LEVELS) - 1.001);
+    int a = int(level);
+    return mix(tent(a, uv), tent(a + 1, uv), level - float(a));
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    int dw = int(pc.dw), dh = int(pc.dh);
+    if (ip.x >= dw || ip.y >= dh) return;
+    vec2 uv = (vec2(ip) + 0.5) / vec2(dw, dh);
+    if (pc.mode == 0u) {
+        vec2 t = 1.0 / vec2(pc.sw, pc.sh);
+        int sw = int(pc.sw), sh = int(pc.sh);
+        if (pc.src == 0u) {
+            // The first reduction leaves out the brightest of each four pixels. A lone sample
+            // that found a highlight is what would otherwise survive as a speck.
+            vec4 sum = vec4(0.0), top = vec4(0.0);
+            float most = -1.0;
+            for (int n = 0; n < 4; n++) {
+                vec4 c = texel(pc.src, sw, sh, ip * 2 + ivec2(n & 1, n >> 1));
+                float l = max(c.r, max(c.g, c.b));
+                if (l > most) { most = l; top = c; }
+                sum += c;
+            }
+            frost[pc.dst + uint(ip.y * dw + ip.x)] = (sum - top) / 3.0;
+            return;
+        }
+        vec4 c = bilinear(pc.src, sw, sh, uv) * 0.25;
+        c += (bilinear(pc.src, sw, sh, uv + t) + bilinear(pc.src, sw, sh, uv - t)
+            + bilinear(pc.src, sw, sh, uv + vec2(t.x, -t.y)) + bilinear(pc.src, sw, sh, uv + vec2(-t.x, t.y))) * 0.1875;
+        frost[pc.dst + uint(ip.y * dw + ip.x)] = c;
+        return;
+    }
+    uint i = uint(ip.y * dw + ip.x);
+    vec4 own = frost[i];
+    float r = frost_r[i];
+    if (own.a < 0.5 || r < 0.7) return;
+    // Each ray ends at a different depth, so its own radius jumps from pixel to pixel, and
+    // near a bright thing two neighbours reading different levels differ enough to show as
+    // dots. The width is a property of the area, so it is read from the neighbours too.
+    // Knight's moves land on both halves of the checkerboard the camera refreshes.
+    const ivec2 taps[8] = ivec2[8](ivec2(1, 2), ivec2(2, -1), ivec2(-1, -2), ivec2(-2, 1),
+                                   ivec2(-1, 2), ivec2(2, 1), ivec2(1, -2), ivec2(-2, -1));
+    float level = log2(r / 0.7), count = 1.0;
+    for (int n = 0; n < 8; n++) {
+        ivec2 q = ip + taps[n];
+        if (q.x < 0 || q.y < 0 || q.x >= dw || q.y >= dh) continue;
+        uint j = uint(q.y * dw + q.x);
+        if (frost[j].a < 0.5 || frost_r[j] < 0.7) continue;
+        level += log2(frost_r[j] / 0.7);
+        count += 1.0;
+    }
+    level /= count;
+    r = 0.7 * pow(2.0, level);
+    vec4 mixed = mix(lookup(uv, level), lookup(uv, level + 1.6), 0.3);
+    // Stored compressed, so one bright sample can't stand out of the blur as a speck.
+    vec3 spread = mixed.rgb / max(mixed.a, 1e-3);
+    spread /= max(1.0 - max(spread.r, max(spread.g, spread.b)), 1e-3);
+    vec3 plain = own.rgb / max(1.0 - max(own.r, max(own.g, own.b)), 1e-3);
+    vec3 c = mix(plain, spread, smoothstep(0.7, 1.6, r)) - plain;
+    // A drawn overlay covers what is behind it, as it did in the camera pass.
+    c *= 1.0 - frost_hist[g.frost_slot.x + i * 2u + 1u].w;
+    uint b = i * 3u;
+    bloom[b] = max(bloom[b] + c.x, 0.0);
+    bloom[b + 1u] = max(bloom[b + 1u] + c.y, 0.0);
+    bloom[b + 2u] = max(bloom[b + 2u] + c.z, 0.0);
+}

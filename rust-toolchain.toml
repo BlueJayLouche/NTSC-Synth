@@ -1,0 +1,5 @@
+# The Rust compiler NTSC Synth v0.8.165 was built and tested with. rustup reads this file and
+# installs this exact version the first time you build in this folder.
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"

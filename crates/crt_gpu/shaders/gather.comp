@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Turns this frame's phosphor light into the blurred screen light map: a tent blur,
+// divided by area. There is no noise in it to average away, so it is not averaged
+// over frames and surfaces follow the picture at once.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 1u) {
+        // The smaller copies, as plain averages of the map.
+        bool second = i >= LOW1_W * LOW1_H;
+        uint k = second ? i - LOW1_W * LOW1_H : i;
+        uvec2 size = second ? uvec2(LOW2_W, LOW2_H) : uvec2(LOW1_W, LOW1_H);
+        if (k >= size.x * size.y) return;
+        uvec2 c = uvec2(k % size.x, k / size.x);
+        uvec2 a = c * uvec2(EM_W, EM_H) / size, b = (c + 1u) * uvec2(EM_W, EM_H) / size;
+        vec3 sum = vec3(0.0);
+        for (uint y = a.y; y < b.y; y++) {
+            for (uint x = a.x; x < b.x; x++) {
+                uint o = EM_OFF + (y * EM_W + x) * 3u;
+                sum += vec3(map_val[o], map_val[o + 1u], map_val[o + 2u]);
+            }
+        }
+        sum /= float((b.x - a.x) * (b.y - a.y));
+        uint at = (second ? LOW2_OFF : LOW1_OFF) + k * 3u;
+        map_val[at] = sum.x; map_val[at + 1u] = sum.y; map_val[at + 2u] = sum.z;
+        return;
+    }
+    if (i >= MAP_CELLS) return;
+    int x = int(i % EM_W), y = int(i / EM_W);
+    vec2 size = 4.0 * g.maps.xy;
+    float cell_area = size.x * size.y / float(MAP_CELLS) * 0.25;
+    const float T[5] = float[5](1.0, 2.0, 3.0, 2.0, 1.0);
+    vec3 sum = vec3(0.0);
+    float area = 0.0;
+    for (int j = -2; j <= 2; j++) {
+        int yy = clamp(y + j, 0, int(EM_H) - 1);
+        for (int k = -2; k <= 2; k++) {
+            int xx = clamp(x + k, 0, int(EM_W) - 1);
+            uint c = (uint(yy) * EM_W + uint(xx)) * 3u + EM_OFF;
+            float w = T[k + 2] * T[j + 2];
+            sum += w * vec3(float(map_dep[c]), float(map_dep[c + 1u]), float(map_dep[c + 2u]));
+            area += w * cell_area;
+        }
+    }
+    vec3 v = sum / MAP_FIX / area;
+    uint at = EM_OFF + i * 3u;
+    map_val[at] = v.x; map_val[at + 1u] = v.y; map_val[at + 2u] = v.z;
+}

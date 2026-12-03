@@ -1,0 +1,11 @@
+[package]
+name = "ntsc_base"
+version = "0.1.0"
+edition = "2021"
+description = "NTSC Synth base layer: DSP helpers, TV standards, stage/param types, profiler, test patterns"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+rayon = { workspace = true }
+rustfft = { workspace = true }

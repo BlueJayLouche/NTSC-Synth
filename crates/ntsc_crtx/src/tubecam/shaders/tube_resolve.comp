@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The optics' sums per tube (one workgroup each): the share of the light
+// the layer takes at once (D) and in all (A), the light launched and the ray
+// queries made. A frame with no light keeps the last D and A. The brightest
+// cell becomes the one next frame's record takes.
+#include "tube_common.glsl"
+
+layout(local_size_x = 256) in;
+
+shared vec4 sum[256];
+
+void main() {
+    uint k = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint n = uint(cells.x * cells.y);
+    vec4 acc = vec4(0.0);
+    for (uint c = lane; c < n; c += 256u) acc += parts[k * n + c];
+    sum[lane] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (lane < s) sum[lane] += sum[lane + s];
+        barrier();
+    }
+    if (lane == 0u) {
+        vec4 t = sum[0];
+        vec4 g = glob[k];
+        if (t.x > 1e-3) g.xy = vec2(t.y / t.x, t.z / t.x);
+        glob[k] = vec4(g.xy, t.x, t.w);
+        stats[3u + k] = stats[k];
+        stats[k] = 0u;
+    }
+}

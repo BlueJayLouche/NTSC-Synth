@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Veiling glare: the light that scatters inside an eye or camera lens. A pyramid
+// of blurred images, each level wider, added back with the energy it took out.
+#include "common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba16f, binding = 12) writeonly uniform image2D out_img;
+layout(push_constant) uniform Push {
+    uint mode;      // 0 down, 1 up, 2 final
+    uint src, dst;  // buffer offsets in floats
+    uint sw, sh, dw, dh;
+    float amount;
+} pc;
+
+vec3 fetchAt(uint off, int w, int h, ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(w - 1, h - 1));
+    uint i = off + uint(p.y * w + p.x) * 3u;
+    return vec3(bloom[i], bloom[i + 1u], bloom[i + 2u]);
+}
+
+vec3 bilinear(uint off, int w, int h, vec2 uv) {
+    vec2 f = uv * vec2(w, h) - 0.5;
+    ivec2 i = ivec2(floor(f));
+    vec2 a = f - vec2(i);
+    return mix(mix(fetchAt(off, w, h, i), fetchAt(off, w, h, i + ivec2(1, 0)), a.x),
+               mix(fetchAt(off, w, h, i + ivec2(0, 1)), fetchAt(off, w, h, i + ivec2(1, 1)), a.x), a.y);
+}
+
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    int dw = int(pc.dw), dh = int(pc.dh), sw = int(pc.sw), sh = int(pc.sh);
+    if (ip.x >= dw || ip.y >= dh) return;
+    vec2 uv = (vec2(ip) + 0.5) / vec2(dw, dh);
+    vec2 t = 1.0 / vec2(sw, sh);
+    vec3 c;
+    if (pc.mode == 0u) {
+        // Wide tent keeps the pyramid free of blocky edges.
+        c = bilinear(pc.src, sw, sh, uv) * 0.25;
+        c += (bilinear(pc.src, sw, sh, uv + vec2(t.x, t.y)) + bilinear(pc.src, sw, sh, uv + vec2(-t.x, t.y))
+            + bilinear(pc.src, sw, sh, uv + vec2(t.x, -t.y)) + bilinear(pc.src, sw, sh, uv + vec2(-t.x, -t.y))) * 0.1875;
+    } else if (pc.mode == 1u) {
+        c = bilinear(pc.src, sw, sh, uv);
+        uint i = pc.dst + uint(ip.y * dw + ip.x) * 3u;
+        vec3 own = vec3(bloom[i], bloom[i + 1u], bloom[i + 2u]);
+        c = mix(own, c, pc.amount);
+    } else {
+        // Final: the sharp picture keeps what the glare did not take.
+        uint i = uint(ip.y * dw + ip.x) * 3u;
+        vec3 sharp = vec3(bloom[i], bloom[i + 1u], bloom[i + 2u]);
+        vec3 wide = bilinear(pc.src, sw, sh, uv);
+        imageStore(out_img, ip, vec4(mix(sharp, wide, pc.amount), 1.0));
+        return;
+    }
+    uint i = pc.dst + uint(ip.y * dw + ip.x) * 3u;
+    bloom[i] = c.x; bloom[i + 1u] = c.y; bloom[i + 2u] = c.z;
+}

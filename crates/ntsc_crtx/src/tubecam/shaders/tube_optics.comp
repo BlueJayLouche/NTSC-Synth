@@ -1,0 +1,215 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+// The light inside the tube (DECISIONS 300), traced with ray queries
+// against the tube's surfaces (optics.rs). One workgroup per optics cell of
+// a tube: its rays leave the lens's exit pupil (the f-number's cone,
+// telecentric) for points of the cell on the layer, through the faceplate's
+// front (Fresnel), to the layer: there the light that enters is absorbed
+// over the layer's optical depth (the signal), a share is sent back into the
+// glass diffusely, the rest leaves the beam side for the mesh and the
+// electrodes. What comes back to the layer, from the glass (the front's
+// reflection, total internal reflection: halation) or from the gun's side
+// (mesh, electrodes), is absorbed where it lands: the flare. Energy is
+// split deterministically at each surface (deposits exact, one branch
+// followed with the sum of the branches' light), so the direct signal has
+// no ray noise. Per cell: the light launched, absorbed at once, absorbed in
+// all, and the ray queries made; per landing cell the flare (fixed point).
+#define TUBE_RAYS
+#include "tube_common.glsl"
+
+layout(local_size_x = 64) in;
+
+shared vec4 sum[64];
+
+// Fresnel reflectance, unpolarised, from index n1 into n2 at cos ci of the
+// incidence (1: total internal reflection).
+float fresnel(float n1, float n2, float ci) {
+    float sn = n1 / n2 * sqrt(max(1.0 - ci * ci, 0.0));
+    if (sn >= 1.0) return 1.0;
+    float ct = sqrt(1.0 - sn * sn);
+    float rs = (n1 * ci - n2 * ct) / (n1 * ci + n2 * ct);
+    float rp = (n1 * ct - n2 * ci) / (n1 * ct + n2 * ci);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+// Through a surface normal to z from n1 into n2 (the tangential part kept ×
+// n1/n2; the caller has checked there is no total reflection).
+vec3 refr(vec3 d, float n1, float n2) {
+    vec2 t = d.xy * (n1 / n2);
+    return vec3(t, sign(d.z) * sqrt(max(1.0 - dot(t, t), 1e-8)));
+}
+
+// Cosine-weighted about the unit normal n.
+vec3 lambert(vec3 n, inout uint s) {
+    float r = sqrt(rnd(s)), a = 6.2831853 * rnd(s);
+    vec3 t = normalize(abs(n.z) < 0.9 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+    vec3 b = cross(n, t);
+    return normalize(t * (r * cos(a)) + b * (r * sin(a)) + n * sqrt(max(1.0 - r * r, 0.0)));
+}
+
+// The nearest surface along the ray (RT cores): its index, the point.
+bool trace_ray(vec3 o, vec3 d, out uint id, out vec3 p) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, 0xFFu, o, 1e-7, d, 1.0);
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
+    id = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+    p = o + d * rayQueryGetIntersectionTEXT(q, true);
+    return true;
+}
+
+void deposit(uint k, vec2 xy, float e, inout uint rng) {
+    vec2 c = (xy + 0.5 * scan.xy) / cells.zw;
+    if (c.x < 0.0 || c.y < 0.0 || c.x >= cells.x || c.y >= cells.y) return;
+    uint cell = uint(c.y) * uint(cells.x) + uint(c.x);
+    uint n = uint(e * FLARE_ONE + rnd(rng));
+    if (n > 0u) atomicAdd(flare[k * uint(cells.x * cells.y) + cell], n);
+}
+
+void main() {
+    uint k = gl_WorkGroupID.z;
+    uint cx = uint(cells.x), cy = uint(cells.y);
+    uint cell = gl_WorkGroupID.y * cx + gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint rays = uint(geo2.w);
+    uint rng = hash(cell * 7919u ^ hash(k * 104729u + ids.x) ^ hash(lane * 97u + 13u));
+    float ng = scan.w, nl = band[k].x, depth = band[k].y, diffuse = band[k].z;
+    // the record of the debug view: the brightest cell's first rays, last frame's
+    uint best = stats[3u + k];
+    bool rec_cell = ids.w != 0u && k == ids.y && best != 0u && (best & 0x3FFFu) == cell;
+    vec4 acc = vec4(0.0);
+    for (uint r = lane; r < rays; r += 64u) {
+        // a point of the cell on the layer and the light the lens brings it
+        vec2 xy = vec2(-0.5 * scan.x, -0.5 * scan.y) + (vec2(gl_WorkGroupID.xy) + vec2(rnd(rng), rnd(rng))) * cells.zw;
+        vec3 val = lens_at(-xy.x / scan.x, xy.y / scan.y);
+        float w0 = min(val[k], 64.0);
+        bool rec_this = rec_cell && r < REC_RAYS;
+        uint nv = 0u;
+        if (w0 <= 0.0) {
+            if (rec_this) for (uint v = 0u; v < REC_VERTS; v++) rec[r * REC_VERTS + v] = vec4(0.0, 0.0, 0.0, -1.0);
+            continue;
+        }
+        acc.x += w0;
+        // from the exit pupil: the cone of the f-number (tan of its half
+        // angle 1 / 2N), aimed at the point through the glass
+        float tmax = 0.5 / max(lens.w, 0.5);
+        float rho = tmax * sqrt(rnd(rng)), phi = 6.2831853 * rnd(rng);
+        vec3 da = normalize(vec3(rho * cos(phi), rho * sin(phi), 1.0));
+        vec3 dg = refr(da, 1.0, ng);
+        vec3 pf = vec3(xy, 0.0) - dg * (scan.z / dg.z);
+        vec3 o = pf - da * 1e-4;
+        vec3 dir = da;
+        float w = w0;
+        bool first = true, inside = false;
+        if (rec_this) rec[r * REC_VERTS + nv++] = vec4(o, 1.0);
+        for (int b = 0; b < 20; b++) {
+            uint id;
+            vec3 p;
+            acc.w += 1.0;
+            if (!trace_ray(o, dir, id, p)) break;
+            if (rec_this && nv < REC_VERTS) rec[r * REC_VERTS + nv++] = vec4(p, w / w0);
+            if (id == S_FRONT) {
+                p.z = -scan.z;
+                if (!inside) {
+                    // into the glass (the reflected part goes back to the lens)
+                    w *= 1.0 - fresnel(1.0, ng, dir.z);
+                    dir = refr(dir, 1.0, ng);
+                    inside = true;
+                } else {
+                    // from inside: reflected (all past the critical angle);
+                    // what passes leaves for the lens
+                    w *= fresnel(ng, 1.0, -dir.z);
+                    dir.z = -dir.z;
+                }
+            } else if (id == S_LAYER) {
+                p.z = 0.0;
+                float espec, ediff, eout;
+                vec3 dout;
+                if (dir.z > 0.0) {
+                    // from the glass: into the layer, absorbed over its depth,
+                    // a share sent back diffusely; what crosses it meets its
+                    // beam side (vacuum): out, or back through it
+                    float ci = dir.z;
+                    float R = fresnel(ng, nl, ci);
+                    float cl = refr(dir, ng, nl).z;
+                    float a = 1.0 - exp(-depth / cl);
+                    float ein = w * (1.0 - R);
+                    ediff = ein * diffuse;
+                    float erest = ein - ediff;
+                    float dep = erest * a;
+                    float ethr = erest - dep;
+                    float rlv = fresnel(nl, 1.0, cl);
+                    eout = ethr * (1.0 - rlv);
+                    float eback = ethr * rlv;
+                    float dep2 = eback * a;
+                    espec = w * R + (eback - dep2) * (1.0 - fresnel(nl, ng, cl));
+                    float d = dep + dep2;
+                    acc.z += d;
+                    if (first) acc.y += d; else deposit(k, p.xy, d, rng);
+                    dout = rlv < 1.0 ? refr(dir, ng, 1.0) : dir;
+                    // the branch followed, with all three's light
+                    float tot = espec + ediff + eout;
+                    float xi = rnd(rng) * tot;
+                    if (xi < espec) dir = vec3(dir.xy, -dir.z);
+                    else if (xi < espec + ediff) dir = lambert(vec3(0.0, 0.0, -1.0), rng);
+                    else { dir = dout; inside = false; }
+                    w = tot;
+                } else {
+                    // from the gun's side: into the layer, absorbed; through it
+                    // into the glass, or reflected back
+                    float ci = -dir.z;
+                    float R = fresnel(1.0, nl, ci);
+                    float cl = -refr(dir, 1.0, nl).z;
+                    float a = 1.0 - exp(-depth / cl);
+                    float ein = w * (1.0 - R);
+                    float dep = ein * a;
+                    float eg = (ein - dep) * (1.0 - fresnel(nl, ng, cl));
+                    acc.z += dep;
+                    deposit(k, p.xy, dep, rng);
+                    float tot = w * R + eg;
+                    if (rnd(rng) * tot < w * R) dir = vec3(dir.xy, -dir.z);
+                    else { dir = refr(dir, 1.0, ng); inside = true; }
+                    w = tot;
+                }
+                first = false;
+            } else if (id == S_MESH) {
+                p.z = geo.x;
+                // the open share passes; the wires reflect diffusely
+                float er = w * (1.0 - geo.y) * geo.z, ep = w * geo.y;
+                if (rnd(rng) * (er + ep) < er) dir = lambert(vec3(0.0, 0.0, -sign(dir.z)), rng);
+                w = er + ep;
+            } else if (id == S_WALL) {
+                w *= geo.w;
+                dir = lambert(-normalize(vec3(p.xy, 0.0)), rng);
+            } else if (id == S_G2) {
+                p.z = geo2.z;
+                w *= geo.w;
+                dir = lambert(vec3(0.0, 0.0, -1.0), rng);
+            } else {
+                // the rim, the target's ring: black
+                w = 0.0;
+            }
+            o = p;
+            if (w < w0 * 1e-4) break;
+            if (w < w0 * 0.01) {
+                if (rnd(rng) < 0.5) break;
+                w *= 2.0;
+            }
+        }
+        if (rec_this) for (uint v = nv; v < REC_VERTS; v++) rec[r * REC_VERTS + v] = vec4(0.0, 0.0, 0.0, -1.0);
+    }
+    sum[lane] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (lane < s) sum[lane] += sum[lane + s];
+        barrier();
+    }
+    if (lane == 0u) {
+        vec4 t = sum[0];
+        parts[k * cx * cy + cell] = t;
+        // the brightest cell (for next frame's record)
+        uint lvl = uint(clamp(t.x / max(float(rays), 1.0) * 256.0, 0.0, 262143.0));
+        if (lvl > 0u) atomicMax(stats[k], (lvl << 14) | cell);
+    }
+}

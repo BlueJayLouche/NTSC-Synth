@@ -1,0 +1,153 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Where the electrons through each mask slot end up. They leave the slot as a beamlet,
+// the slot's shape with sloped edges because the beam has width where it is deflected.
+// Rays across the beamlet find which phosphor stripes lie under it, and each stripe
+// takes the exact share of the beamlet that overlaps it. The rest lands on the black
+// matrix. Nothing is sampled, so brightness follows a stray landing without steps.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+float ramp(float x) { x = max(x, 0.0); return x * x; }
+// Area under a flat top of half width h with edges of half width p, up to x.
+float across(float x, float h, float p) {
+    return (ramp(x + h + p) - ramp(x + h - p) - ramp(x - h + p) + ramp(x - h - p)) / (4.0 * p);
+}
+// Share of a beamlet centred at f that falls between lo and hi.
+float overlap(float lo, float hi, float f, float h, float p) {
+    return (across(hi - f, h, p) - across(lo - f, h, p)) / (2.0 * h);
+}
+
+// How the charge lay along the slot's height, for this frame.
+float bands[LIT_BANDS];
+bool has_bands = false;
+
+// Hands one stripe cell its share of the charge, and records which part of it is lit.
+void place(uint id, vec3 p, vec3 dir, vec2 fh, float pen, bool shape, uint d0, uint d1, uint d2, uint d3) {
+    Dot t = dots[id];
+    vec3 c = vec3(t.cx, t.cy, t.cz), u, v, n;
+    dotFrame(c, u, v, n);
+    // Where the beamlet's middle crosses this cell's plane.
+    vec3 r = p + dir * (dot(c - p, n) / dot(dir, n)) - c;
+    vec2 at = vec2(dot(r, u), dot(r, v));
+    float su = overlap(-t.hu, t.hu, at.x, fh.x, pen), sv = overlap(-t.hv, t.hv, at.y, fh.y, pen);
+    float s = clamp(su * sv, 0.0, 1.0);
+    if (s <= 0.0) return;
+    uint h = id * 4u;
+    atomicAdd(landed[h], uint(float(d0) * s));
+    atomicAdd(landed[h + 1u], uint(float(d1) * s));
+    atomicAdd(landed[h + 2u], uint(float(d2) * s));
+    atomicAdd(landed[h + 3u], uint(float(d3) * s));
+    if (!shape) return;
+    // Extent of the lit part, in 0 to 1 over the cell.
+    vec2 lo = max(at - fh, vec2(-t.hu, -t.hv)), hi = min(at + fh, vec2(t.hu, t.hv));
+    hi = max(hi, lo);
+    vec2 size = (hi - lo) / (2.0 * vec2(t.hu, t.hv));
+    vec2 mid = (0.5 * (lo + hi) / vec2(t.hu, t.hv) + 1.0) * 0.5;
+    vec2 sq = mid * mid + size * size / 12.0;
+    // The moments below are whole numbers, so a faint charge would round its shape down to a
+    // thin line or a dot. A faint one counts as this much, which bright ones outweigh.
+    float w = (float(d0 >> 2) + float(d3 >> 2)) * s;
+    if (w <= 0.0) return;
+    w = max(w, 2048.0);
+    uint a = id * 13u;
+    atomicAdd(dot_acc[a], uint(w));
+    atomicAdd(dot_acc[a + 1u], uint(w * mid.x));
+    atomicAdd(dot_acc[a + 2u], uint(w * mid.y));
+    atomicAdd(dot_acc[a + 3u], uint(w * sq.x));
+    atomicAdd(dot_acc[a + 4u], uint(w * sq.y));
+    // The bands of the part that fell here, in this cell's own eight bands.
+    float seen[LIT_BANDS];
+    float total = 0.0;
+    for (uint j = 0u; j < LIT_BANDS; j++) {
+        float y = mix(lo.y, hi.y, (float(j) + 0.5) / float(LIT_BANDS));
+        float f = clamp(((y - at.y) / fh.y + 1.0) * 0.5, 0.0, 1.0) * float(LIT_BANDS) - 0.5;
+        int i = clamp(int(floor(f)), 0, int(LIT_BANDS) - 2);
+        float e = has_bands ? mix(bands[i], bands[i + 1], clamp(f - float(i), 0.0, 1.0)) : 1.0;
+        seen[j] = e;
+        total += e;
+    }
+    if (total <= 0.0) return;
+    for (uint j = 0u; j < LIT_BANDS; j++) atomicAdd(dot_acc[a + 5u + j], uint(w * seen[j] / total));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(dots.length())) return;
+    uint b = i * 4u, eb = i * 3u;
+    uint d0 = deposit[b], d1 = deposit[b + 1u], d2 = deposit[b + 2u], d3 = deposit[b + 3u];
+    if ((d0 | d1 | d2 | d3) == 0u) return;
+    deposit[b] = 0u; deposit[b + 1u] = 0u; deposit[b + 2u] = 0u; deposit[b + 3u] = 0u;
+
+    uint gun = i % 3u, slot = i / 3u;
+    int cols = int(g.mask2.z);
+    int col = int(slot % uint(cols)), row = int(slot / uint(cols));
+    float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+    vec2 sp = slotPos(col, row, stag);
+    vec3 err = vec3(slot_err[eb], slot_err[eb + 1u], slot_err[eb + 2u]);
+
+    // How the scan line's charge lay along the slot's height. From a distance the whole
+    // opening stands in for it.
+    bool shape = inShapeBox(sp);
+    if (shape) {
+        uint o = i * LIT_BANDS;
+        for (uint j = 0u; j < LIT_BANDS; j++) {
+            bands[j] = float(atomicExchange(slot_bins[o + j], 0u));
+            has_bands = has_bands || bands[j] > 0.0;
+        }
+    }
+
+    // Beamlet at the screen. The slopes on its edges are the beam's own width where it
+    // is deflected, thrown across the gap between mask and screen.
+    float gap = g.mask2.x * qFactor(sp);
+    float pen = max(1.5 * g.spot.z * gap / -g.yoke.x, 4.0e-6);
+    float grow = 1.0 + gap / -g.yoke.x;
+    vec2 fh = vec2(g.mask.z, g.mask.w) * grow;
+
+    float dome = domeAt(sp);
+    vec3 p = vec3(sp, zMask(sp) + dome);
+    vec3 ideal = idealDir(col, row, gun, stag);
+
+    // The magnet's turn for this very slot, from its own flight through the field.
+    if (g.mag1.w > 0.0) err += slot_turn[slot].xyz;
+    vec3 dir = normalize(ideal + err);
+
+    // Rays only find which cells lie under the beamlet. The share each takes comes from
+    // the shapes every frame, so the cells found stay good until the landing has moved
+    // far enough to reach another one.
+    const float SETTLED = 2.0e-5;
+    float moved = length(err - land_cache[i].err) * gap * 1.5;
+    LandCache was = land_cache[i];
+    if (was.hit != 0u && moved < SETTLED && abs(dome - was.dome) < 1.0e-5) {
+        if (was.hit != 0xffffffffu) place(was.hit - 1u, p, dir, fh, pen, shape, d0, d1, d2, d3);
+        if (was.pad0 != 0u) place(was.pad0 - 1u, p, dir, fh, pen, shape, d0, d1, d2, d3);
+        if (was.pad1 != 0u) place(was.pad1 - 1u, p, dir, fh, pen, shape, d0, d1, d2, d3);
+        if (was.pad2 != 0u) place(was.pad2 - 1u, p, dir, fh, pen, shape, d0, d1, d2, d3);
+        return;
+    }
+    // On its stripe one ray does. Off it the beamlet can straddle stripes and cells, so
+    // rays over its width and height, and a little beyond, find each one once.
+    bool wander = length(err) * gap * 1.5 > 2.5e-5;
+    int count = wander ? 6 : 1;
+    atomicAdd(rays[2], uint(count));
+    int seen[6];
+    int n_seen = 0;
+    vec2 reach = (fh + vec2(pen + SETTLED)) * 0.94;
+    for (int k = 0; k < count; k++) {
+        vec2 off = wander ? vec2(float(k % 3 - 1) * reach.x, (k < 3 ? -1.0 : 1.0) * reach.y) : vec2(0.0);
+        float t;
+        int hit = tracePhosphor(p + vec3(off, 0.0), dir, gap * 4.0, -1, t);
+        if (hit < 0) continue;
+        bool known = false;
+        for (int j = 0; j < n_seen; j++) known = known || seen[j] == hit;
+        if (known) continue;
+        seen[n_seen++] = hit;
+        place(uint(hit), p, dir, fh, pen, shape, d0, d1, d2, d3);
+    }
+    land_cache[i].err = err;
+    land_cache[i].dome = dome;
+    land_cache[i].hit = n_seen > 4 ? 0u : (n_seen > 0 ? uint(seen[0]) + 1u : 0xffffffffu);
+    land_cache[i].pad0 = n_seen > 1 ? uint(seen[1]) + 1u : 0u;
+    land_cache[i].pad1 = n_seen > 2 ? uint(seen[2]) + 1u : 0u;
+    land_cache[i].pad2 = n_seen > 3 ? uint(seen[3]) + 1u : 0u;
+}

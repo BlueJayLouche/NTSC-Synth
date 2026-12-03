@@ -1,0 +1,11 @@
+[package]
+name = "crt_core"
+version.workspace = true
+edition.workspace = true
+description = "Analog CRT TV physics without any GPU code: signal input, sync, deflection, electron optics calibration, phosphor lattice and tube meshes."
+license = "Unlicense"
+publish = false
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true

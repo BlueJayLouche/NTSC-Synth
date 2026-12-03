@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Halation, worked out from the glass instead of traced. Light entering the faceplate
+// beyond the critical angle cannot leave through the front, so it reflects back and
+// lands on the phosphor at a distance set by its angle: 2 t tan(angle). Nothing comes
+// back nearer than the critical angle allows except a weak Fresnel share, which is why
+// a real tube shows a ring with a dark gap inside it.
+//
+// A cone of directions carries sin^2(angle) of a flat emitter's light, so each band of
+// angles here has an exact share. Each is filled from smaller copies of the screen light. The phosphor
+// layer then scatters what lands, and camera.comp views that through the glass like
+// any other phosphor light. Nothing here is a strength setting.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+
+const int TRAPPED = 12;  // Bands beyond the critical angle.
+const int LEAKED = 3;    // Bands inside it, carried by partial reflection.
+
+// Screen light from one of the smaller maps, read smoothly. Each map is coarser than
+// the spacing of the samples that read it, so no bright area can fall between samples.
+vec3 screenLight(vec2 p, bool coarse) {
+    vec2 uv = p / g.maps.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return vec3(0.0);
+    return coarse ? mapRead(LOW2_OFF, LOW2_W, LOW2_H, uv, false) : mapRead(LOW1_OFF, LOW1_W, LOW1_H, uv, false);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= HAL_W * HAL_H) return;
+    vec2 at = (vec2(i % HAL_W, i / HAL_W) + 0.5) / vec2(HAL_W, HAL_H) * 2.0 * g.maps.xy - g.maps.xy;
+    float t = g.glass.x, n = g.glass.y, alpha = g.glass.z;
+    float s2_c = 1.0 / (n * n);  // sin^2 of the critical angle.
+    vec3 sum = vec3(0.0);
+    for (int ring = 0; ring < LEAKED + TRAPPED; ring++) {
+        // Equal shares of sin^2(angle) on each side of the critical angle.
+        bool leak = ring < LEAKED;
+        float a = leak ? s2_c * float(ring) / float(LEAKED) : s2_c + (1.0 - s2_c) * float(ring - LEAKED) / float(TRAPPED);
+        float b = leak ? s2_c * float(ring + 1) / float(LEAKED) : s2_c + (1.0 - s2_c) * float(ring + 1 - LEAKED) / float(TRAPPED);
+        float s2 = 0.5 * (a + b), c = sqrt(1.0 - s2);
+        float back = 1.0;
+        if (leak) {
+            float out_sin = n * sqrt(s2);
+            back = fresnel(c, sqrt(max(1.0 - out_sin * out_sin, 0.0)), n, 1.0);
+        }
+        float share = (b - a) * back * exp(-alpha * 2.0 * t / c);
+        // The whole band between this ring's two angles, not one radius, so a bright
+        // edge fades away smoothly instead of in steps. Samples spiral through the band.
+        float r_in = 2.0 * t * sqrt(a / (1.0 - a)), r_out = 2.0 * t * sqrt(b / (1.0 - b));
+        bool coarse = r_out - r_in > 0.012;
+        float spacing = coarse ? 0.0166 : 0.0083;
+        int samples = clamp(int(PI * (r_out * r_out - r_in * r_in) / (spacing * spacing)), 16, 64);
+        vec3 ring_sum = vec3(0.0);
+        for (int k = 0; k < samples; k++) {
+            float s2_k = mix(a, b, (float(k) + 0.5) / float(samples));
+            float radius = 2.0 * t * sqrt(s2_k / (1.0 - s2_k));
+            float angle = float(ring) * 1.1 + float(k) * 2.39996323;
+            ring_sum += screenLight(at + vec2(cos(angle), sin(angle)) * radius, coarse);
+        }
+        sum += ring_sum * share / float(samples);
+    }
+    // The phosphor layer sends back its albedo over the area it covers.
+    sum *= g.phos.y * g.bezel.w;
+    uint o = HAL_OFF + i * 3u;
+    map_val[o] = sum.x; map_val[o + 1u] = sum.y; map_val[o + 2u] = sum.z;
+}

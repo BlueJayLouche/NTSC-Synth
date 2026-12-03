@@ -1,0 +1,11 @@
+[package]
+name = "ntsc_signal"
+version = "0.1.0"
+edition = "2021"
+description = "NTSC Synth signal layer: generator (encoder), VBI, receiver (decoder)"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+ntsc_base = { path = "../ntsc_base" }
+rayon = { workspace = true }

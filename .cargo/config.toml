@@ -1,0 +1,6 @@
+# Windows builds target CPUs with AVX2 and FMA ("x86-64-v3": Intel Core 4th generation (Haswell,
+# 2013) and later, AMD Ryzen and later). This is how the released ntsc_synth.exe is built.
+# To build for your own CPU only (faster, but the .exe may not run on other computers), use
+#   rustflags = ["-C", "target-cpu=native"]
+[target.'cfg(windows)']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

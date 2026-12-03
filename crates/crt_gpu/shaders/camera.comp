@@ -1,0 +1,1811 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Develops the image. Phosphor light is read from the film, held for the eye's
+// persistence. Camera rays add the rest: the plane under the set, reflections in the glass, and the look of the
+// cabinet, its clear rear shell and the parts seen through it.
+#include "common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+// mode 0: the picture. mode 1: the room at half resolution (`room_half`), before it. mode 2: the
+// room at render size for the upscaler (g.upscale), before it. mode 3: the picture with the room
+// shaded here, when the upscaler failed this frame.
+// row0: the first row of this band; a long pass is drawn in bands so other work can run between.
+layout(push_constant) uniform Push { uint mode; uint row0; } pc;
+
+// Specialised pipelines. The generic pipeline (SPEC_ON 0) reads every switch from the settings.
+// A specialised one has the switches below fixed to the settings of the moment, so the compiler
+// drops the code they turn off and the pass needs fewer registers. The results are the same.
+layout(constant_id = 0) const int SPEC_ON = 0;
+layout(constant_id = 1) const int SPEC_PART = 0;     // the measured part (ON), 0 for none
+layout(constant_id = 2) const int SPEC_VIEWS = 0;    // the debugging views (frame.w)
+layout(constant_id = 3) const int SPEC_EXACT = 0;    // exact coverage or subpixels (matte.z, matte.w)
+layout(constant_id = 4) const int SPEC_FROST = 0;    // a frosted shell (case_col.w above 0)
+layout(constant_id = 5) const int SPEC_LIGHT = 0;    // sun, lamp or neither (light.x)
+layout(constant_id = 6) const int SPEC_UPSCALE = 0;  // the room upscaled (upscale[0].w)
+#define SPEC(dyn, fixed) (SPEC_ON == 0 ? (dyn) : (fixed))
+#define VIEWS SPEC(g.frame.w, float(SPEC_VIEWS))
+#define LIGHT_MODE SPEC(g.light.x, float(SPEC_LIGHT))
+
+// The bright core of the lamp or the sun, as a mirror sees it. Neither has a model.
+vec3 lightSeen(vec3 p, vec3 d) {
+    if (LIGHT_MODE == 2.0) {
+        vec3 m = p - g.lamp_pos.xyz;
+        float b = dot(m, d), c = dot(m, m) - 0.0012;
+        float h = b * b - c;
+        if (h <= 0.0 || b > 0.0 || dot(d, g.lamp_axis.xyz) > -0.45) return vec3(0.0);
+        return vec3(1.0, 0.72, 0.42) * 30.0 * g.light.y;
+    }
+    if (LIGHT_MODE == 1.0) return g.sun_col.xyz * 60.0 * g.light.y * smoothstep(0.99985, 0.99995, dot(d, g.sun.xyz));
+    return vec3(0.0);
+}
+
+// The same, seen directly: a cubic spline over the grid, so its cells leave no bands.
+vec3 planeSmooth(vec2 xz, out vec3 scr_) {
+    vec2 c = clamp(gridUV(xz), vec2(1.0), vec2(float(GRID) - 3.001));
+    ivec2 i = ivec2(c);
+    vec2 a = c - vec2(i), b = 1.0 - a;
+    vec4 wx = vec4(b.x * b.x * b.x, 3.0 * a.x * a.x * a.x - 6.0 * a.x * a.x + 4.0, -3.0 * a.x * a.x * a.x + 3.0 * a.x * a.x + 3.0 * a.x + 1.0, a.x * a.x * a.x) / 6.0;
+    vec4 wy = vec4(b.y * b.y * b.y, 3.0 * a.y * a.y * a.y - 6.0 * a.y * a.y + 4.0, -3.0 * a.y * a.y * a.y + 3.0 * a.y * a.y + 3.0 * a.y + 1.0, a.y * a.y * a.y) / 6.0;
+    vec3 sum = vec3(0.0), own = vec3(0.0);
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            uint o = uint(i.y + y - 1) * GRID + uint(i.x + x - 1);
+            float w_ = wx[x] * wy[y];
+            sum += w_ * plane_now[o * 2u].xyz;
+            own += w_ * plane_now[o * 2u + 1u].xyz;
+        }
+    }
+    scr_ = sum;
+    return own * g.light.y;
+}
+
+// That reflection in a surface: sharp for glass, spread by roughness for plastic.
+vec3 envRough(vec3 p, vec3 d, float rough) {
+    if (rough < 0.15) {
+        // Real glass is never an optically perfect mirror: this spreads it by under a degree.
+        vec3 a = normalize(cross(d, vec3(0.31, 0.87, 0.38))), b = cross(d, a);
+        float s = rough * 0.18, k = s * 0.7;
+        vec3 sum = envLook(p, normalize(d + a * s), false) + envLook(p, normalize(d - a * s), false)
+                 + envLook(p, normalize(d + b * s), false) + envLook(p, normalize(d - b * s), false);
+        // With neither sun nor lamp there is no bright core to see.
+        vec3 shine = vec3(0.0);
+        if (LIGHT_MODE == 1.0 || LIGHT_MODE == 2.0) {
+            shine = lightSeen(p, normalize(d + a * s)) + lightSeen(p, normalize(d - a * s)) + lightSeen(p, normalize(d + b * s)) + lightSeen(p, normalize(d - b * s))
+                  + lightSeen(p, normalize(d + (a + b) * k)) + lightSeen(p, normalize(d - (a + b) * k)) + lightSeen(p, normalize(d + (a - b) * k)) + lightSeen(p, normalize(d - (a - b) * k));
+        }
+        return sum * 0.25 + shine * 0.125;
+    }
+    // A rough surface blurs what it reflects over a wide lobe, so no shape survives.
+    vec3 a = normalize(cross(d, vec3(0.31, 0.87, 0.38))), b = cross(d, a);
+    float s = rough * 0.9, h_ = s * 0.5;
+    return 0.125 * (envLook(p, normalize(d + a * s), true) + envLook(p, normalize(d - a * s), true)
+                  + envLook(p, normalize(d + b * s), true) + envLook(p, normalize(d - b * s), true)
+                  + envLook(p, normalize(d + (a + b) * h_), true) + envLook(p, normalize(d - (a + b) * h_), true)
+                  + envLook(p, normalize(d + (a - b) * h_), true) + envLook(p, normalize(d - (a - b) * h_), true));
+}
+
+uint extra_rays = 0u;
+// Light left on a camera ray below which nothing further along it is shaded: under a 4096th of
+// what a surface sends, far below a step of the output even for the lamp seen directly.
+const float T_CUT = 1.0 / 4096.0;
+// Measure camera parts: the part numbered in focus.w is left out, so its cost shows as the drop
+// in the camera pass's time. 0 leaves everything in.
+#define ON(k) (SPEC(uint(g.focus.w + 0.5), uint(SPEC_PART)) != (k))
+// The room's light falling on the phosphor and the matte haze: the same broad lobe looking
+// straight out of the screen everywhere on it, worked out once a frame (stage_light.comp,
+// `roomLobe`), not once per pixel. Read at the start of main.
+vec3 s_room_lobe = vec3(0.0);
+// Lip points of the triangle being shaded, and their weights.
+uvec3 trace_slots = uvec3(0u);
+vec3 trace_w = vec3(0.0);
+
+// The same reflection for the lip, which looks across the screen and the frame around
+// it. What it sees each way was traced in the bake, so no rays are cast here.
+vec3 envLip(vec3 p, vec3 N, vec3 d, float rough, vec3 near_colour) {
+    vec2 f = clamp(lipViewAt(N, d), vec2(0.0), vec2(float(LIP_VIEW_SIDE) - 1.001));
+    uvec2 c = uvec2(f);
+    vec2 m = f - vec2(c);
+    uint at = c.y * LIP_VIEW_SIDE + c.x;
+    vec4 v = vec4(0.0);
+    float w = 0.0;
+    for (int k = 0; k < 3; k++) {
+        if (trace_slots[k] == 0u) continue;
+        uint o = (trace_slots[k] - 1u) * LIP_VIEW + at;
+        v += trace_w[k] * mix(mix(lip_view[o], lip_view[o + 1u], m.x), mix(lip_view[o + LIP_VIEW_SIDE], lip_view[o + LIP_VIEW_SIDE + 1u], m.x), m.y);
+        w += trace_w[k];
+    }
+    if (w <= 0.0) return envRough(p, d, rough);
+    v /= w;
+    vec3 sum = v.x * envRough(p, d, rough) + max(1.0 - v.x - v.y, 0.0) * near_colour;
+    if (v.y > 1e-3) {
+        // The lit face of the screen. Its picture reaches the lip through lipLight.
+        vec2 q = v.zw / v.y;
+        vec2 g_ = clamp((q / g.maps.xy * 0.5 + 0.5) * vec2(LIP_CELLS_X, LIP_CELLS_Y), vec2(0.0), vec2(LIP_CELLS_X, LIP_CELLS_Y) - 0.001);
+        uvec2 b = uvec2(g_);
+        vec2 a = g_ - vec2(b);
+        uint o = b.y * (LIP_CELLS_X + 1u) + b.x, up = LIP_CELLS_X + 1u;
+        sum += v.y * screenGlow(q, mix(mix(screen_own[o], screen_own[o + 1u], a.x), mix(screen_own[o + up], screen_own[o + up + 1u], a.x), a.y)) * g.stage.w * LIP_SCREEN_SHARE;
+    }
+    return sum;
+}
+
+float cell(ivec3 c) {
+    uvec3 u = uvec3(c + 32768);
+    return float(pcg(u.x + pcg(u.y + pcg(u.z))) & 0xffffu) / 65535.0;
+}
+// Smooth noise with its gradient: value in w, gradient in xyz.
+vec4 noiseGrad(vec3 x) {
+    ivec3 i = ivec3(floor(x));
+    vec3 f = x - vec3(i);
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float a = cell(i), b = cell(i + ivec3(1, 0, 0)), c = cell(i + ivec3(0, 1, 0)), d = cell(i + ivec3(1, 1, 0));
+    float e = cell(i + ivec3(0, 0, 1)), h = cell(i + ivec3(1, 0, 1)), k = cell(i + ivec3(0, 1, 1)), l = cell(i + ivec3(1, 1, 1));
+    float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + k, k6 = a - b - e + h;
+    float k7 = -a + b + c - d + e - h - k + l;
+    return vec4(du * vec3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+                          k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+                          k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y),
+                a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z);
+}
+
+struct Surf { vec3 n; vec3 E; vec3 scr; vec3 lamp; uint mat; uvec3 v; vec3 w; };
+
+// The screen's light changes with the picture, so it is kept out of the frame
+// average that smooths edges. `live_t` is what the camera ray has passed through.
+vec3 live_ = vec3(0.0), live_t = vec3(1.0);
+// True while shading the lip, whose reflection was traced in the bake.
+bool trace_env = false;
+// Still shading kept (g.reuse.x): on this pixel this frame the room's own shading (the light
+// and reflections of the cabinet, the parts, the plane, the walls and the glass) is taken from
+// last frames' average, so the work for it is skipped. What changes with the picture (the
+// screen's light on everything, the glass's halation, the picture itself) is still worked out.
+bool skip_room = false;
+// Behind frosted plastic: everything here reaches the eye blurred by the frost, by at least a
+// couple of pixels. Reflections are read from the room's light averaged once a frame, the
+// way walls behind frost already are, instead of several lookups each.
+bool blurred_view = false;
+// Room at half resolution (g.reuse.z): this pixel sees the surface its two by two block's
+// shaded pixel saw, so it takes that pixel's room light (`half_room`).
+bool use_half = false;
+vec3 half_room = vec3(0.0);
+
+// Plaster on the walls, with a painted skirting board and a small shoe along the floor.
+// Height above the floor picks the profile, whose slope tilts the normal.
+vec3 shadeWall(vec3 hit, uint k, float px) {
+    vec3 N = wallNormal(k);
+    float h = hit.y - g.stage.x;
+    vec2 q = k == 4u ? hit.xz : vec2(k < 2u ? hit.z : hit.x, hit.y);
+    vec3 albedo = WALL_ALBEDO;
+    vec3 tilt = vec3(0.0);
+    float crease = 1.0;
+    const float BOARD = 0.17;
+    if (h < BOARD) {
+        // Skirting board: gloss-free white paint. Slope of the profile by height.
+        albedo = vec3(0.86, 0.85, 0.82);
+        float slope = 0.0;
+        if (h < 0.022) slope = -cos(h / 0.022 * 1.5708) * 0.9;          // Quarter round shoe.
+        else if (h > 0.135) {
+            float a = (h - 0.135) / (BOARD - 0.135);                   // Ogee cap.
+            slope = sin(a * 6.2832) * 0.8 + 0.5 * a;
+        }
+        tilt.y = -slope;
+        // Dark lines where the pieces meet.
+        crease *= 1.0 - 0.55 * exp(-pow((h - 0.022) / 0.002, 2.0));
+        crease *= 1.0 - 0.35 * exp(-pow((h - 0.135) / 0.0018, 2.0));
+        crease *= 0.45 + 0.55 * smoothstep(0.0, 0.012, h);
+    } else {
+        // Plaster: broad trowel waves, then a fine sanded tooth, fading as it gets small.
+        float tex = clamp(0.004 / max(px, 1e-6) - 0.3, 0.0, 1.0), fine = clamp(0.0012 / max(px, 1e-6) - 0.3, 0.0, 1.0);
+        vec4 broad = noiseGrad(vec3(q * 7.0, float(k) * 7.0));
+        // Nothing is read from a layer too fine to show at this distance.
+        vec4 mid = tex > 0.0 ? noiseGrad(vec3(q.x * 46.0 + q.y * 19.0, q.y * 61.0, float(k) * 3.0)) : vec4(0.0);
+        vec4 tooth = fine > 0.0 ? noiseGrad(vec3(q * 420.0, float(k))) : vec4(0.0);
+        tilt = vec3(broad.x, broad.y, broad.z) * 0.012 + vec3(mid.x, mid.y, mid.z) * 0.03 * tex + vec3(tooth.x, tooth.y, tooth.z) * 0.05 * fine;
+        albedo *= 0.965 + 0.07 * broad.w + 0.035 * (mid.w - 0.5) * tex;
+        // The board stands proud of the wall and shades the plaster just above it.
+        crease *= 0.7 + 0.3 * smoothstep(BOARD, BOARD + 0.05, h);
+    }
+    N = normalize(N + tilt - N * dot(tilt, N));
+    vec3 scr;
+    vec3 own = wallLight(hit, k, scr);
+    vec3 L; float reach;
+    vec3 power = lightFrom(hit, L, reach);
+    // The wall's grid holds the plain wall. The tilt only changes how the direct light falls.
+    float plain = max(dot(wallNormal(k), L), 1e-3), bent = max(dot(N, L), 0.0);
+    own += power * (bent - plain) * clamp(plain * 12.0, 0.0, 1.0) * 0.6 * step(0.0, reach - 1e-6);
+    vec3 paint = albedo / WALL_ALBEDO;
+    live_ += live_t * onWall(scr) * paint * crease;
+    return g.own_wall.xyz * paint * max(own, vec3(0.0)) * g.light.y * crease;
+}
+
+
+// Reads the interpolated normal, light map position, baked light and material of a hit.
+// A surface's shape and material only. `surfLight` adds the light at it.
+Surf surfGeom(uint prim, vec2 bc, uint offset) {
+    uint tri = (prim + offset) * 3u;
+    vec3 w = vec3(1.0 - bc.x - bc.y, bc);
+    Surf s;
+    s.n = normalize(attrs[tri].xyz * w.x + attrs[tri + 1u].xyz * w.y + attrs[tri + 2u].xyz * w.z);
+    uint c0 = corners[tri], c1 = corners[tri + 1u], c2 = corners[tri + 2u];
+    s.mat = c0 & 63u;
+    s.v = uvec3(c0 >> 6, c1 >> 6, c2 >> 6);
+    s.w = w;
+    s.E = vec3(0.0); s.scr = vec3(0.0); s.lamp = vec3(0.0);
+    return s;
+}
+void surfLight(inout Surf s) {
+    vec3 w = s.w;
+    uvec3 i = s.v;
+    vec3 scr = vert_light[i.x * 2u].xyz * w.x + vert_light[i.y * 2u].xyz * w.y + vert_light[i.z * 2u].xyz * w.z;
+    vec4 own = vert_light[i.x * 2u + 1u] * w.x + vert_light[i.y * 2u + 1u] * w.y + vert_light[i.z * 2u + 1u] * w.z;
+    s.E = own.xyz * g.light.y;
+    s.scr = scr;
+    s.lamp = vec3(own.w);
+}
+Surf surfAt(uint prim, vec2 bc, uint offset) {
+    Surf s = surfGeom(prim, bc, offset);
+    surfLight(s);
+    return s;
+}
+
+Surf cabinetHit(rayQueryEXT q, uint offset) {
+    return surfAt(uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)), rayQueryGetIntersectionBarycentricsEXT(q, true), offset);
+}
+
+// Soft highlight of a light of angular radius `size` on a surface: a microfacet lobe
+// widened by the size of the source, so a light shows as a real sheen with a bright
+// middle and a long falloff.
+float sheen(vec3 N, vec3 V, vec3 L, float rough, float size) {
+    vec3 H = normalize(L + V);
+    float nh = max(dot(N, H), 0.0), nl = dot(N, L), nv = max(dot(N, V), 0.15);
+    float b = clamp(rough * rough + size * 0.5, 0.0, 1.0);
+    float k = nh * nh * (b * b - 1.0) + 1.0;
+    return size * size * b * b / (k * k * 4.0 * nv) * smoothstep(0.0, 0.15, nl);
+}
+
+// A surface. `E` is the light reaching it by other paths. `lamp_seen` is how much of
+// the sun or lamp reaches it, from rays.
+vec3 lit(vec3 albedo, float rough, float metal, vec3 N, vec3 dir, vec3 hit, vec3 E, vec3 lamp_seen) {
+    vec3 V = -dir;
+    float nv = max(-dot(dir, N), 0.001);
+    vec3 F0 = mix(vec3(0.04), albedo, metal);
+    // A rough surface loses most of the mirror-like rise at glancing angles.
+    float smooth_ = (1.0 - rough) * (1.0 - rough);
+    vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - nv, 5.0) * smooth_ * smooth_ * smooth_;
+    vec3 spec = blurred_view ? envLook(hit, reflect(dir, N), true) : trace_env ? envLip(hit, N, reflect(dir, N), rough, E * albedo) : envRough(hit, reflect(dir, N), rough);
+    // The lamp or sun directly, shaded per pixel.
+    vec3 L; float reach;
+    vec3 power = lightFrom(hit, L, reach) * g.light.y * lamp_seen;
+    if (reach > 0.0) {
+        E += power * max(dot(N, L), 0.0);
+        spec += power * sheen(N, V, L, rough, LIGHT_MODE == 2.0 ? 0.06 : 0.02) * (LIGHT_MODE == 2.0 ? 30.0 : 15.0);
+    }
+    return E * albedo * (1.0 - metal) + F * spec;
+}
+
+// Moulded plastic: a very fine spark-eroded finish, far too small to read as a
+// pattern at any normal distance, on a surface with a little long-range waviness.
+// Most of what the eye sees of it is the soft sheen it gives the lights.
+vec3 moulded(vec3 N, vec3 hit, float px) {
+    vec3 b = vec3(sin(hit.y * 61.0 + hit.x * 13.0), sin(hit.x * 53.0 - hit.z * 29.0), sin(hit.z * 47.0 + hit.y * 23.0)) * 0.0035;
+    float tex = clamp(0.00042 / max(px, 1e-6) - 0.5, 0.0, 1.0);
+    if (tex > 0.0) {
+        // Turned off the axes, so the noise lattice can't line up into streaks.
+        vec3 q = vec3(0.80 * hit.x - 0.60 * hit.y, 0.60 * hit.x + 0.80 * hit.y, hit.z + 0.37 * hit.x);
+        b += (noiseGrad(q * 5400.0).xyz * 0.03 + noiseGrad(q * 2400.0 + 31.0).xyz * 0.018) * tex;
+    }
+    return normalize(N + b - N * dot(N, b));
+}
+
+// The screen's light on the panel's lip: its matte scatter and its sheen, one colour at
+// a time. The rays were cast once, in stage.comp. Each lip point keeps where this
+// colour's light comes from now, so the sheen follows the camera and the picture
+// with no rays and no noise.
+vec3 lipLight(Surf s, vec3 N, vec3 V, vec3 albedo, float rough) {
+    uvec3 a = uvec3(lip_slot[s.v.x], lip_slot[s.v.y], lip_slot[s.v.z]);
+    vec3 result = vec3(0.0);
+    for (uint ch = 0u; ch < 3u; ch++) {
+        vec4 q = vec4(0.0);
+        for (int k = 0; k < 3; k++) {
+            if (a[k] > 0u) q += lip_now[(a[k] - 1u) * 3u + ch] * s.w[k];
+        }
+        if (q.w <= 0.0) continue;
+        float len = length(q.xyz), nv = max(dot(N, V), 0.02);
+        vec3 L = q.xyz / max(len, 1e-9);
+        // Light from many directions at once widens the highlight.
+        float focus = clamp(len / q.w, 0.02, 1.0), al = rough * rough;
+        float a2 = min(al * al + (1.0 - focus) / focus * 0.25, 1.0);
+        vec3 H = normalize(L + V);
+        float nh = max(dot(N, H), 0.0), nl = max(dot(N, L), 0.0), vh = max(dot(V, H), 0.0), k_ = al * 0.5;
+        float d = nh * nh * (a2 - 1.0) + 1.0;
+        float F = 0.04 + 0.96 * pow(1.0 - vh, 5.0);
+        float spec = a2 / (PI * d * d) * F / (4.0 * (nl * (1.0 - k_) + k_) * (nv * (1.0 - k_) + k_)) * PI;
+        result[ch] = q.w * (albedo[ch] + spec);
+    }
+    return result;
+}
+
+// Lit cabinet plastic. `px` is the width of a camera pixel on this surface, in metres.
+vec3 shadeCabinet(vec3 hit, vec3 dir, Surf s, float px) {
+    vec3 N = s.n;
+    if (dot(N, dir) > 0.0) N = -N;
+    vec3 nb = moulded(N, hit, px);
+    vec3 albedo = g.bezel.xyz;
+    float rough = g.glass.w, shade = 1.0;
+    bool face = N.z > 0.6 && hit.z > g.cab2.y - 0.012;
+    if (face) {
+        // The face isn't dead flat: a slight crown makes the sheen run across it.
+        nb = normalize(nb + vec3(hit.x / g.cab0.x, (hit.y - 0.5 * (g.cab0.y + g.cab0.z)) / g.cab0.y, 0.0) * 0.05);
+        float line = clamp(0.0016 / max(px, 1e-6) - 0.25, 0.0, 1.0);
+        // Seam between the frame and the control strip.
+        float sd = hit.y - g.cab0.w;
+        float seam = (1.0 - smoothstep(0.0004, 0.0011, abs(sd))) * line;
+        nb.y += sign(sd) * 0.7 * seam;
+        shade *= 1.0 - 0.8 * seam;
+        // Speaker grilles: a field of round holes with softened rims.
+        vec2 gp = vec2(abs(hit.x) - g.cab1.x, hit.y - g.cab1.y);
+        vec2 gb = abs(gp) - g.cab1.zw + 0.005;
+        float gd = length(max(gb, vec2(0.0))) - 0.005 + min(max(gb.x, gb.y), 0.0);
+        shade *= 1.0 - 0.5 * (1.0 - smoothstep(0.0, 0.001, abs(gd + 0.0015))) * line;
+        if (gd < -0.002) {
+            const float PITCH = 0.0034, HOLE = 0.00115;
+            vec2 r = vec2(1.0, 1.7320508) * PITCH;
+            vec2 a = mod(gp, r) - 0.5 * r, b = mod(gp + 0.5 * r, r) - 0.5 * r;
+            vec2 v = dot(a, a) < dot(b, b) ? a : b;
+            float d = length(v);
+            float vis = clamp(PITCH / (px * 2.2) - 0.6, 0.0, 1.0);
+            float hole = 1.0 - smoothstep(HOLE - px * 0.7, HOLE + px * 0.7, d);
+            float cover = mix(0.33, hole, vis);
+            float rim = (1.0 - smoothstep(0.0, 0.0006, abs(d - HOLE - 0.0002))) * vis;
+            nb = normalize(nb + vec3(v / max(d, 1e-6), 0.0) * 0.6 * rim);
+            shade *= 1.0 - cover * 0.97;
+        }
+    }
+    N = normalize(nb);
+    // Only the lip can see the screen.
+    vec2 reach = abs(hit.xy);
+    // The glass curves back at its edges, so the lip starts from the glass, not from z = 0.
+    bool lip = reach.x < g.cab4.z + 0.016 && reach.y < g.cab4.w + 0.016 && hit.z > zOut(hit.xy) - 0.004;
+    if (lip && g.feat0.y > 0.5) live_ += live_t * lipLight(s, N, -dir, albedo, rough) * shade;
+    live_ += live_t * s.scr * (lip ? LIP_SCREEN_SHARE : 1.0) * albedo * shade;
+    if (skip_room) return vec3(0.0);
+    trace_env = lip && g.feat0.y > 0.5 && g.pass7.w > 0.5;
+    trace_slots = uvec3(lip_slot[s.v.x], lip_slot[s.v.y], lip_slot[s.v.z]);
+    trace_w = s.w;
+    vec3 shaded = lit(albedo, rough, 0.0, N, dir, hit, s.E, s.lamp);
+    trace_env = false;
+    return shaded * shade;
+}
+
+// Everything behind the panel, by material.
+vec3 shadePart(vec3 hit, vec3 dir, Surf s, float px) {
+    vec3 N = s.n;
+    if (dot(N, dir) > 0.0) N = -N;
+    vec3 c = vec3(0.02);
+    float rough = 0.5, metal = 0.0;
+    float fine = clamp(0.0009 / max(px, 1e-6) - 0.3, 0.0, 1.0);
+    float ang = atan(hit.y, hit.x);
+    switch (s.mat) {
+    case 1u: { // Graphite coating, brushed on.
+        c = vec3(0.022, 0.022, 0.023); rough = 0.72;
+        N = normalize(N + noiseGrad(vec3(hit.xy * 90.0, hit.z * 30.0)).xyz * 0.05 * fine);
+        break; }
+    case 2u: c = vec3(0.55, 0.55, 0.56); rough = 0.34; metal = 1.0; break;
+    case 3u: { // Enamelled copper windings.
+        c = vec3(0.60, 0.26, 0.11); rough = 0.3; metal = 1.0;
+        float turns = sin(ang * 190.0);
+        N = normalize(N + normalize(vec3(-hit.y, hit.x, 0.0)) * turns * 0.35 * fine);
+        break; }
+    case 4u: c = vec3(0.022); rough = 0.45; break;
+    case 5u: c = vec3(0.045, 0.045, 0.05); rough = 0.6; break;
+    case 6u: { // Paper phenolic board, with faint printed lines on top.
+        c = vec3(0.40, 0.29, 0.16); rough = 0.55;
+        float grid = smoothstep(0.42, 0.5, abs(fract(hit.x * 90.0) - 0.5)) + smoothstep(0.42, 0.5, abs(fract(hit.z * 90.0) - 0.5));
+        c *= 1.0 - 0.2 * min(grid, 1.0) * fine;
+        break; }
+    case 7u: c = vec3(0.016); rough = 0.42; break;
+    case 8u: c = vec3(0.52, 0.035, 0.03); rough = 0.3; break;
+    case 9u: c = vec3(0.72, 0.73, 0.74); rough = 0.42; metal = 1.0; break;
+    case 10u: c = vec3(0.018, 0.028, 0.075); rough = 0.28; break;
+    case 11u: c = vec3(0.016); rough = 0.2; break;
+    case 12u: c = vec3(0.62, 0.50, 0.32); rough = 0.5; break;
+    case 13u: { // Wound tape.
+        c = vec3(0.02); rough = 0.34;
+        float wrap = sin((hit.x + hit.y) * 420.0 + ang * 3.0);
+        N = normalize(N + vec3(wrap * 0.18 * fine));
+        break; }
+    case 14u: c = vec3(0.74, 0.72, 0.66); rough = 0.6; break;
+    case 15u: return g.motion.w > 0.0 ? vec3(5.0, 1.5, 0.25) : vec3(0.01);
+    case 17u: c = vec3(0.86, 0.86, 0.84); rough = 0.2; metal = 1.0; break; // Bright metal lettering.
+    case 18u: c = vec3(0.72, 0.70, 0.62); rough = 0.45; break;
+    case 24u: { // The power key: the cabinet's plastic, with the power symbol printed thin on its
+        // face in a grey not far from it (a ring open at the top, and a bar through it).
+        c = g.bezel.xyz; rough = g.glass.w;
+        if (N.z > 0.8) {
+            vec2 q = (hit.xy - g.button.xy) / g.button.z;
+            const float RING = 0.36, STROKE = 0.05;
+            float ring = abs(length(q) - RING) - STROKE * 0.5;
+            // The ring's gap: 40 degrees either side of straight up.
+            if (q.y > 0.0 && abs(atan(q.x, q.y)) < radians(40.0)) {
+                vec2 e = vec2(sin(radians(40.0)), cos(radians(40.0))) * RING;
+                ring = min(length(vec2(abs(q.x), q.y) - e), 1e3) - STROKE * 0.5;
+            }
+            vec2 b = abs(q - vec2(0.0, 0.25)) - vec2(STROKE * 0.5, 0.24);
+            float bar = length(max(b, vec2(0.0))) + min(max(b.x, b.y), 0.0);
+            float aa = px / g.button.z;
+            float ink = 1.0 - smoothstep(-aa, aa, min(ring, bar));
+            c = mix(c, vec3(0.16, 0.16, 0.16), ink);
+        }
+        break; }
+    case 19u: c = vec3(0.34, 0.17, 0.07); rough = 0.4; break;
+    case 20u: c = vec3(0.03); rough = 0.8; break;
+    case 21u: c = vec3(0.012); rough = 0.36; break;
+    default: c = g.bezel.xyz; break;
+    }
+    live_ += live_t * s.scr * c * (1.0 - metal);
+    if (skip_room) return vec3(0.0);
+    return lit(c, rough, metal, N, dir, hit, s.E, s.lamp);
+}
+
+// Distance into a vent opening in the shell, in metres: above zero means open.
+float vent(vec3 p, vec3 N) {
+    float z0 = g.cab3.x - 0.05, z1 = g.cab2.w + 0.05;
+    float d = -1.0;
+    if (p.z < z0 && p.z > z1) {
+        if (abs(N.x) > 0.7) {
+            // Upright slots low on each side, in two banks.
+            float along = fract((p.z - z1) / 0.0105) - 0.5;
+            float s = (0.21 - abs(along)) * 0.0105;
+            float y0 = g.cab0.z + 0.03;
+            d = min(s, min(p.y - y0, y0 + 0.085 - p.y));
+            d = min(d, abs(p.z - (z0 + z1) * 0.5) - 0.012);
+        } else if (N.y > 0.5) {
+            // Rows across the roof.
+            float along = fract((p.z - z1) / 0.012) - 0.5;
+            float s = (0.2 - abs(along)) * 0.012;
+            d = min(s, 0.075 - abs(abs(p.x) - 0.085));
+        }
+    }
+    if (N.z < -0.6) {
+        // Rows across the back.
+        float along = fract(p.y / 0.0115) - 0.5;
+        float s = (0.2 - abs(along)) * 0.0115;
+        d = max(d, min(s, 0.06 - abs(p.x)));
+        d = min(d, (g.cab0.y * 0.2 - abs(p.y - (g.cab0.y + g.cab0.z) * 0.5)));
+    }
+    // Screw wells in the shoulder.
+    if (p.z > g.cab3.x - 0.02 && N.z < -0.3) {
+        vec2 q = vec2(abs(p.x) - g.cab3.w, min(abs(p.y - g.cab4.x), abs(p.y - g.cab4.y)));
+        d = max(d, 0.0042 - length(q));
+    }
+    return d;
+}
+
+// One crossing of a clear plastic wall. Adds what the wall reflects and scatters,
+// and reduces what shows through it.
+// The speaker grilles' holes at a point of the front panel: 1 where a hole is open.
+float grilleOpen(vec3 hit, float px) {
+    vec2 gp = vec2(abs(hit.x) - g.cab1.x, hit.y - g.cab1.y);
+    vec2 gb = abs(gp) - g.cab1.zw + 0.005;
+    if (length(max(gb, vec2(0.0))) - 0.005 + min(max(gb.x, gb.y), 0.0) >= -0.002) return 0.0;
+    const float PITCH = 0.0034, HOLE = 0.00115;
+    vec2 r = vec2(1.0, 1.7320508) * PITCH;
+    vec2 a = mod(gp, r) - 0.5 * r, b = mod(gp + 0.5 * r, r) - 0.5 * r;
+    float d = length(dot(a, a) < dot(b, b) ? a : b);
+    return mix(0.33, 1.0 - smoothstep(HOLE - px * 0.7, HOLE + px * 0.7, d), clamp(PITCH / (px * 2.2) - 0.6, 0.0, 1.0));
+}
+
+// The frosted texture: soft noise fixed to the surface, a little over a pixel across
+// or the finest real grain up close. It fades slowly as the real texture stops being resolved.
+float frostGrain(vec3 hit, float px) {
+    float level = max(log2(max(px, 1e-6) / 0.00022), 0.0), low = floor(level);
+    float size = 0.00045 * pow(2.0, low);
+    float n = mix(noiseGrad(hit / size).w, noiseGrad(hit / (size * 2.0) + 7.0).w, level - low);
+    return (n - 0.5) * 1.0 / (1.0 + 0.5 * level);
+}
+
+// Interleaved gradient noise (Jimenez 2014): its errors are close together on screen, so a
+// small blur removes them, where white noise would stay coarse.
+float gradientNoise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+// A direction through a rough wall, by a GGX sample: a tight middle and long tails.
+vec3 bendThrough(vec3 dir, vec2 pixel, float spread) {
+    // While the camera moves the pattern holds still on screen: nothing then flickers from
+    // frame to frame and the frost pass smooths it, so no averaging over time is needed.
+    float n = g.prev_up.w > 0.5 ? mod(g.frame.z, 16.0) : 0.0;
+    // The turn follows gradient noise. The lean doesn't: its rare long tails would fall on a
+    // regular lattice of pixels and show as rows of dots around anything bright.
+    uvec2 q = uvec2(pixel);
+    float lean = float(pcg(q.x * 73856093u ^ q.y * 19349663u ^ uint(n) * 83492791u)) / 4294967296.0;
+    vec2 xi = vec2(min(lean, 0.82), gradientNoise(pixel + 5.588238 * n));
+    float tilt = spread * sqrt(xi.x / (1.0 - xi.x)), turn = xi.y * 6.2831853;
+    vec3 u = normalize(cross(abs(dir.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0), dir)), v = cross(dir, u);
+    return normalize(dir + (u * cos(turn) + v * sin(turn)) * tilt);
+}
+
+// What was seen through this point of the frosted wall last frame. The wall doesn't move, so
+// the point is found again in last frame's picture whatever the camera did, and samples
+// keep averaging while it moves. False where the wall wasn't in view there.
+bool frostHistory(vec3 X, int w, int h, out vec3 was, out vec3 was_front) {
+    was = vec3(0.0);
+    was_front = vec3(0.0);
+    vec3 v = X - g.prev_pos.xyz;
+    float z = dot(v, g.prev_fwd.xyz);
+    if (z < 1e-3) return false;
+    vec2 p = vec2(dot(v, g.prev_right.xyz), -dot(v, g.prev_up.xyz)) / z * g.prev_pos.w + vec2(w, h) * 0.5 - 0.5;
+    ivec2 i = ivec2(floor(p));
+    vec2 a = p - vec2(i);
+    if (i.x < 0 || i.y < 0 || i.x + 1 >= w || i.y + 1 >= h) return false;
+    float want = length(v), got = 0.0;
+    for (int n = 0; n < 4; n++) {
+        ivec2 c = i + ivec2(n & 1, n >> 1);
+        float k = ((n & 1) == 1 ? a.x : 1.0 - a.x) * ((n >> 1) == 1 ? a.y : 1.0 - a.y);
+        uint at_ = g.frost_slot.y + uint(c.y * w + c.x) * 2u;
+        vec4 t = frost_hist[at_];
+        if (t.a > 0.0 && abs(t.a - want) < max(0.01, 0.03 * want)) {
+            was += t.rgb * k;
+            was_front += frost_hist[at_ + 1u].rgb * k;
+            got += k;
+        }
+    }
+    if (got < 0.6) return false;
+    was /= got;
+    was_front /= got;
+    return true;
+}
+
+// A wall of clear or frosted plastic. Light meets it in three ways:
+// - Reflected off the rough surface. Frosting turns a mirror into a broad sheen, so the
+//   surface takes the room's light from a wide lobe and the lamp as a soft glow.
+// - Scattered in the body, which gives the milky look. The slanted path through a wall is
+//   longer, so the plastic turns whiter where it curves away and along its edges.
+// - Passed through, tinted by the plastic, and bent by the rough surfaces. `spread` is
+//   the angle of that bending, which frost.comp turns into a blur by distance.
+// Roughness is GGX, where Walter et al. 2007 fitted about 0.45 for frosted glass. Crossing a
+// tilted facet turns a ray by about (1 - 1/n) of the tilt, at each of the two surfaces.
+void clearWall(vec3 hit, vec3 dir, Surf s, float px, bool behind_frost, inout vec3 T, inout vec3 room, out float spread) {
+    // `s` has its shape only (surfGeom); its light is read below, where it is needed.
+    vec3 N = s.n;
+    if (dot(N, dir) > 0.0) N = -N;
+    bool neck = s.mat == 23u, panel = s.mat == 0u;
+    float wall = neck ? 0.0022 : g.cab3.y;
+    float open_ = 0.0, edge = 0.0;
+    if (s.mat == 22u) {
+        float d = vent(hit, s.n);
+        open_ = clamp(d / max(px, 1e-5) + 0.5, 0.0, 1.0);
+        edge = (1.0 - smoothstep(0.0, 0.0012, abs(d))) * clamp(0.003 / max(px, 1e-6) - 0.3, 0.0, 1.0);
+    } else if (panel && N.z > 0.6 && hit.z > g.cab2.y - 0.012) {
+        open_ = grilleOpen(hit, px);
+    }
+    float frost = neck || SPEC(false, SPEC_FROST == 0) ? 0.0 : g.case_col.w;
+    float alpha = frost * frost * 0.45;
+    // A frosted wall: what lies behind it is settled by the frost's own history, so this pixel
+    // is shaded in full from here on.
+    if (open_ < 0.5 && !neck && alpha > 0.0) { skip_room = false; use_half = false; }
+    // Long moulding waves, which make reflections run instead of mirror.
+    vec3 w = vec3(sin(hit.y * 83.0 + hit.z * 29.0), sin(hit.z * 71.0 - hit.x * 37.0), sin(hit.x * 67.0 + hit.y * 31.0)) * 0.002 * (1.0 + 2.0 * frost);
+    N = normalize(N + w - N * dot(N, w));
+    // A fully open part of a vent: nothing of the wall shows there but its edge.
+    if (open_ >= 1.0 && !panel) {
+        if (edge > 0.0 && !skip_room) room += T * edge * envRough(hit, reflect(dir, N), 0.2) * 0.14;
+        T *= 1.0 - 0.3 * edge;
+        spread = 0.0;
+        return;
+    }
+    surfLight(s);
+    // The frosted texture: a fine grain fixed to the surface, down to what a pixel can show.
+    float grain = frost > 0.0 && !behind_frost && ON(19u) ? frostGrain(hit, px) * smoothstep(0.0, 0.25, frost) : 0.0;
+    const float IOR = 1.49;
+    float ci = max(-dot(dir, N), 0.001);
+    float ct = sqrt(max(1.0 - (1.0 - ci * ci) / (IOR * IOR), 0.05));
+    float F = fresnel(ci, ct, 1.0, IOR);
+    // A rough surface loses most of the mirror's rise at glancing angles.
+    // A tilted facet turns a reflection by twice its tilt but a refraction by only a third of
+    // it, so a surface that blurs what is behind it a little scatters reflections widely.
+    float rough = mix(0.07, 0.9, sqrt(frost));
+    float smooth_ = pow(1.0 - clamp((rough - 0.07) / 0.93, 0.0, 1.0), 3.0);
+    F = mix(0.04, F, smooth_ * smooth_);
+    float both = 2.0 * F / (1.0 + F);
+    vec3 r = reflect(dir, N);
+    float haze = neck ? 0.0 : 0.004 + 0.03 * edge;
+    float body = neck ? 0.0 : caseHaze(ct) * max(1.0 + 0.5 * grain, 0.0);
+    vec3 L_; float reach_;
+    vec3 sent_ = lightFrom(hit, L_, reach_) * g.light.y;
+    vec3 tint = g.case_col.xyz;
+    vec3 milky = pow(tint, vec3(0.75));
+    // Frosting scatters mostly onwards, so a wall glows where light arrives from behind
+    // it and much less where it arrives from the viewer's side.
+    float facing = dot(N, L_);
+    if (panel && abs(hit.x) < g.cab4.z + 0.016 && abs(hit.y) < g.cab4.w + 0.016 && hit.z > zOut(hit.xy) - 0.004) s.scr *= LIP_SCREEN_SHARE;
+    vec3 scatter = (s.E + s.scr + sent_ * abs(facing)) * haze
+                 + ((s.E + s.scr) * 0.45 + sent_ * (facing > 0.0 ? facing * 0.3 : -facing * 0.6)) * body * milky;
+    if (!skip_room && (frost == 0.0 || ON(18u))) {
+        // A wall behind frost only reaches the eye blurred, so its average is enough.
+        vec3 spec = behind_frost ? envLook(hit, r, true) : envRough(hit, r, rough);
+        // envRough's rough lobe leaves the lamp out: here it is a soft patch, not a white ellipse.
+        if (rough >= 0.15 && reach_ > 0.0) spec += sent_ * sheen(N, -dir, L_, rough, LIGHT_MODE == 2.0 ? 0.06 : 0.02) * (LIGHT_MODE == 2.0 ? 30.0 : 15.0);
+        if (open_ < 1.0) room += T * (1.0 - open_) * (spec * both * max(1.0 + 0.3 * grain, 0.0) + scatter);
+        if (edge > 0.0) room += T * edge * envRough(hit, r, 0.2) * 0.14;
+    }
+    // The screen on the inside of the panel's lip.
+    if (panel && g.feat0.y > 0.5 && abs(hit.x) < g.cab4.z + 0.016 && abs(hit.y) < g.cab4.w + 0.016 && hit.z > zOut(hit.xy) - 0.004) {
+        live_ += live_t * lipLight(s, N, -dir, milky * (body + 0.03), 0.5);
+    }
+    // Colour by the path through the plastic. Most of what scatters carries on forwards.
+    vec3 passed = pow(tint, vec3(1.0 / ct)) * (1.0 - both) * (1.0 - 0.3 * body);
+    T *= mix(passed, vec3(1.0), open_) * (1.0 - 0.3 * edge);
+    spread = open_ < 0.5 && !neck ? alpha * 2.0 * (1.0 - 1.0 / IOR) * 1.05 : 0.0;
+}
+
+// Column and row, as fractions, of the slot whose green phosphor lies at p.
+// The mask is smaller than the screen, so a phosphor sits further from the
+// centre than its slot. Walk from the slot under p to the one whose green
+// phosphor is here. Every column has its own stagger, so the row is per column.
+void latticeAt(vec2 p, out float cf, out float rf) {
+    float pitch = g.mask.x, cols = g.mask2.z, rows = g.mask2.w;
+    cf = p.x / pitch + cols * 0.5 - 0.5; rf = p.y / g.mask.y + rows * 0.5 - 0.5;
+    for (int i = 0; i < 4; i++) {
+        int c = clamp(int(round(cf)), 0, int(cols) - 1);
+        float st = (g.aim.w > 0.5 && (c & 1) == 1) ? 0.5 : 0.0;
+        int r = clamp(int(round(rf - st)), 0, int(rows) - 1);
+        uint id = (uint(r) * uint(cols) + uint(c)) * 3u + 1u;
+        Dot d = dots[id];
+        cf += (p.x - d.cx - dot_shown[id].x) / pitch;
+        rf += (p.y - d.cy - dot_shown[id].y) / g.mask.y;
+    }
+}
+
+// Glow round bright slots, gathered where this pixel's ray meets the phosphor layer.
+// Light from a slot's grains spreads sideways through the coating and off the aluminium
+// behind it, the same distance every way: the slot's rectangle blurred by a Gaussian of
+// GLOW_WIDTH stripe half-widths. Each pixel sums the few slots in reach, worked out at its
+// own point on the glass, so the glow is smooth at any zoom and costs the same however
+// many slots are lit. `px` is the pixel's size on the phosphor, `through` the glass's
+// transmission along the ray. Radiance per band.
+const float GLOW_WIDTH = 0.9;
+vec3 slotGlow(vec2 p, float px, float through, float cf, float rf) {
+    float cols = g.mask2.z, rows = g.mask2.w;
+    int c0 = int(round(cf));
+    float n2 = g.glass.y * g.glass.y;
+    float half_px2 = 0.25 * px * px;
+    // Every slot has the same size but at the picture's edge, so the blur's width is worked out
+    // again only when it changes.
+    float last_hu = -1.0, s = 0.0, K = 0.0;
+    vec3 sum = vec3(0.0);
+    for (int col = c0 - 1; col <= c0 + 1; col++) {
+        if (col < 0 || col >= int(cols)) continue;
+        float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+        int r0 = int(round(rf - stag));
+        for (int row = r0 - 1; row <= r0 + 1; row++) {
+            if (row < 0 || row >= int(rows)) continue;
+            uint base = (uint(row) * uint(cols) + uint(col)) * 3u;
+            for (uint gun = 0u; gun < 3u; gun++) {
+                // The slot's glow as emit.comp worked it out this frame; none if it wrote none
+                // (unlit, or not in view).
+                uint o = (base + gun) * 4u;
+                vec4 r3 = glow_rec[o + 3u];
+                if (r3.x != g.frame.z) continue;
+                vec4 r0_ = glow_rec[o];
+                float hu = r3.w, lu = r0_.z, lv = r0_.w;
+                // The pixel's own size widens the blur a little, so nothing between
+                // pixels is skipped.
+                if (hu != last_hu) { s = sqrt(GLOW_WIDTH * GLOW_WIDTH * hu * hu + half_px2); K = 0.70710678 / s; last_hu = hu; }
+                vec2 q = p - r0_.xy;
+                vec2 out_ = max(abs(q) - vec2(lu, lv), vec2(0.0)) / s;
+                // Three blurs past the lit part the glow has ended.
+                if (max(out_.x, out_.y) >= 3.0) continue;
+                float taper = 1.0 - smoothstep(2.4, 3.0, length(out_));
+                if (taper <= 0.0) continue;
+                float across_ = boxBlur(q.x / lu, s / lu) * taper;
+                vec4 ca = glow_rec[o + 1u];
+                if (r3.y > 0.5) {
+                    // Bands all alike: the eight blurred bands add up to the blurred whole.
+                    sum[gun] += ca.x * across_ * boxBlur(q.y / lv, s / lv);
+                    continue;
+                }
+                vec4 cb = glow_rec[o + 2u];
+                // Each band is the blurred edge below it less the one above, and neighbouring
+                // bands share an edge: nine edges for eight bands.
+                float bh2 = lv / 4.0;
+                float e_lo = erfApprox((q.y + lv) * K), acc = 0.0;
+                for (uint b = 0u; b < 8u; b++) {
+                    float e_hi = erfApprox((q.y + lv - bh2 * float(b + 1u)) * K);
+                    acc += (b < 4u ? ca[b] : cb[b - 4u]) * (e_lo - e_hi);
+                    e_lo = e_hi;
+                }
+                sum[gun] += across_ * acc;
+            }
+        }
+    }
+    return sum * g.matte.y * through / (PI * n2);
+}
+
+// How much of the glow is drawn spread out, from 0 far away to 1 up close: once the
+// blur is under a pixel wide, emit.comp adds it to the slot's own light instead.
+float glowSpread(float sigma_px) { return smoothstep(0.6, 1.6, sigma_px); }
+
+// Slots too large on the film to draw there (see the end of emit.comp), drawn at the point
+// p on the phosphor that this pixel sees. The same shape as `splatShape` draws close up:
+// soft sides of 0.8 pixels, the beamlet's slope top and bottom, round corners, the charge
+// along the height, the powder's grains and ragged edges. `px` is the pixel's size there.
+vec3 bigSlots(vec2 p, float px, float cf, float rf) {
+    float cols = g.mask2.z, rows = g.mask2.w;
+    int c0 = int(round(cf));
+    float soft = max(0.8 * px, 3.0e-6);
+    float grain = clamp(9.0e-6 / px - 0.3, 0.0, 1.0);
+    vec3 sum = vec3(0.0);
+    for (int col = c0 - 1; col <= c0 + 1; col++) {
+        if (col < 0 || col >= int(cols)) continue;
+        float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+        int r0 = int(round(rf - stag));
+        for (int row = r0 - 1; row <= r0 + 1; row++) {
+            if (row < 0 || row >= int(rows)) continue;
+            for (uint gun = 0u; gun < 3u; gun++) {
+                uint id = (uint(row) * uint(cols) + uint(col)) * 3u + gun;
+                vec4 r3 = big_slots[id * 4u + 3u];
+                if (r3.y != g.frame.z || r3.x <= 0.0) continue;
+                vec4 r0_ = big_slots[id * 4u];
+                vec2 q = p - r0_.xy;
+                float a0 = q.x / r0_.z, b0 = q.y / r0_.w;
+                float sa = soft / r0_.z, sb = max(r3.z, soft) / r0_.w;
+                float a = abs(a0), b = abs(b0);
+                if (a > 1.0 + sa + 0.1 || b > 1.0 + sb) continue;
+                if (grain > 0.0) a += grain * 0.05 * noise2(p / 1.8e-5, gun);
+                float ra = 0.55, rb = min(ra * r0_.z / max(r0_.w, 1e-9), 0.5);
+                float ca = a - 1.0 + ra, cb = b - 1.0 + rb;
+                if (ca > 0.0 && cb > 0.0) b = 1.0 - rb + rb * length(vec2(ca / ra, cb / rb));
+                float k = clamp((1.0 + sa - a) / (2.0 * sa), 0.0, 1.0) * clamp((1.0 + sb - b) / (2.0 * sb), 0.0, 1.0);
+                if (k <= 0.0) continue;
+                vec4 ba = big_slots[id * 4u + 1u], bb = big_slots[id * 4u + 2u];
+                float fb = clamp((b0 + 1.0) * 0.5, 0.0, 1.0) * 8.0 - 0.5;
+                int bi = clamp(int(floor(fb)), 0, 6);
+                float v0 = bi < 4 ? ba[bi] : bb[bi - 4];
+                float v1 = bi + 1 < 4 ? ba[bi + 1] : bb[bi - 3];
+                k *= mix(v0, v1, clamp(fb - float(bi), 0.0, 1.0));
+                if (grain > 0.0) k *= mix(1.0, powder(p, gun), grain * (gun == 2u ? 1.0 : 0.62));
+                sum[gun] += light_avg[id].x * r3.x * k;
+            }
+        }
+    }
+    return sum;
+}
+
+// Where a camera ray that meets the outer glass reaches the phosphor (p), the pixel's size
+// there (px, metres), and the share of the phosphor's light that comes back out along it.
+// `step_x` and `step_y` are how far the point on the phosphor moves for one pixel right and one
+// pixel down: the pixel's real footprint there, foreshortened by the angle and the curve.
+// `cf`, `rf`: where p falls in the lattice (latticeAt), worked out once in main for every
+// gather that needs it.
+struct GlassView { vec2 p; float px; float through; vec2 step_x; vec2 step_y; float cf; float rf; };
+
+// Where a ray meeting the outer glass at h reaches the phosphor.
+vec3 innerFrom(vec3 h, vec3 d) {
+    vec3 N = nOut(h.xy);
+    if (dot(N, d) > 0.0) N = -N;
+    float ci = -dot(d, N), sn = sqrt(max(1.0 - ci * ci, 0.0)) / g.glass.y, ct = sqrt(max(1.0 - sn * sn, 0.0));
+    vec3 td = normalize(d / g.glass.y + (ci / g.glass.y - ct) * N);
+    return h + td * ((zIn(h.xy) - h.z) / td.z);
+}
+
+GlassView glassView(vec3 hit, vec3 dir, float along, float f) {
+    vec3 N = nOut(hit.xy);
+    if (dot(N, dir) > 0.0) N = -N;
+    float ci = -dot(dir, N), sn = sqrt(max(1.0 - ci * ci, 0.0)) / g.glass.y, ct = sqrt(max(1.0 - sn * sn, 0.0));
+    vec3 inner = innerFrom(hit, dir);
+    GlassView v;
+    v.p = inner.xy;
+    v.px = along / f / max(ci, 0.2);
+    v.through = (1.0 - fresnel(ci, ct, 1.0, g.glass.y)) * exp(-g.glass.z * length(inner - hit));
+    // The rays one pixel right and one down, met on the glass's tangent plane at the hit.
+    vec3 o = hit - dir * along, base = dir / max(dot(dir, g.cam_fwd.xyz), 1e-4);
+    vec3 dx = normalize(base + g.cam_right.xyz / f), dy = normalize(base - g.cam_up.xyz / f);
+    vec3 hx = o + dx * (dot(hit - o, N) / dot(dx, N)), hy = o + dy * (dot(hit - o, N) / dot(dy, N));
+    v.step_x = innerFrom(hx, dx).xy - inner.xy;
+    v.step_y = innerFrom(hy, dy).xy - inner.xy;
+    return v;
+}
+
+// What the camera pass draws on the phosphor itself: slots too large for the film, and the glow.
+vec3 phosphorGather(GlassView v) {
+    // Slots go to this pass at 8 pixels a half-width: a triad is then 40 or more.
+    bool big = g.mask.x / max(v.px, 1e-9) > 30.0;
+    float spread = g.matte.y > 0.0 ? glowSpread(GLOW_WIDTH * g.mask.z / max(v.px, 1e-9)) : 0.0;
+    vec3 sum = big && ON(2u) ? bigSlots(v.p, v.px, v.cf, v.rf) : vec3(0.0);
+    if (spread > 0.0 && ON(1u)) sum += spread * slotGlow(v.p, v.px, v.through, v.cf, v.rf);
+    return sum;
+}
+
+// How much of a pixel the exact-coverage drawing takes, from the triad's width in pixels:
+// from 0.7 pixels (below that the pixel spans more slots than are summed) to 10 (above that
+// the film draws each slot with its full detail).
+float exactShare(float px) {
+    if (SPEC(g.matte.z < 0.5 && g.matte.w < 0.5, SPEC_EXACT == 0)) return 0.0;
+    float triad = g.mask.x / max(px, 1e-9);
+    return smoothstep(0.7, 1.0, triad) * (1.0 - smoothstep(6.0, 10.0, triad));
+}
+
+// sin(pi x) / (pi x).
+float sincPi(float x) { float a = 3.14159265 * x; return abs(a) < 1e-4 ? 1.0 : sin(a) / a; }
+
+// Share of a triangle of half-width r centred at c that lies left of x.
+float triBelow(float x, float c, float r) {
+    float u = clamp((x - c) / r, -1.0, 1.0);
+    return u < 0.0 ? 0.5 * (u + 1.0) * (u + 1.0) : 1.0 - 0.5 * (1.0 - u) * (1.0 - u);
+}
+
+// Exact coverage. Each slot is a lit rectangle of even brightness; its light in this pixel is
+// the share of the pixel's area it covers, worked out exactly, so it is as if the pixel were
+// sampled endlessly, for the cost of one pass over the slots around it. The stripes then beat
+// against the pixels as they do on a camera's sensor. With the display's subpixels known
+// (matte.w), each colour is worked out over its own subpixel's part of the pixel instead,
+// which triples the detail across. Each subpixel then weighs what is under it with a
+// triangle 1.5 subpixels wide each side, as ClearType's filter does, so the colours of
+// neighbouring subpixels don't break into strong bands of their own.
+// Light from the 50 ms average, as the film's eye sum is.
+// How slow the wave is that a stripe period of `period` pixels draws when sampled once a pixel,
+// from 0 (a wave of 4 pixels or less) to 1 (30 or more). A period under 2 pixels folds into a
+// slower wave (aliasing), and one near 2 pixels gives a pixel-to-pixel pattern whose strength
+// swells and fades slowly. The slower the wave, the wider the bands it draws across the
+// screen. A period the pixels can show as it is (over about 2.5 pixels) gives 0.
+float waveLength(float period) {
+    float nu = 1.0 / max(period, 1e-3);           // cycles a pixel
+    float f = abs(nu - round(nu));                // folded into 0 .. 0.5
+    float swell = 1.0 / max(1.0 - 2.0 * f, 1e-3); // the slow swell near 2 pixels
+    return nu > 0.5 ? max(1.0 / max(f, 1e-3), swell) : swell;
+}
+float waveSlowness(float period) { return smoothstep(4.0, 30.0, waveLength(period)); }
+
+// Exact coverage with its slow waves made shallower, kx and ky of the pattern kept across
+// and up, from the four sums `exactCoverage` keeps: pattern both ways, pattern across only,
+// pattern up only, even average.
+vec3 keptWaves(vec3 both, vec3 across_only, vec3 up_only, vec3 even, float kx, float ky) {
+    return kx * ky * both + kx * (1.0 - ky) * across_only + (1.0 - kx) * ky * up_only + (1.0 - kx) * (1.0 - ky) * even;
+}
+
+vec3 exactCoverageAll(GlassView v, int pixel_x) {
+    // Subpixel centres across the pixel and up it, in pixels, and their widths and heights: R G B.
+    vec3 off = vec3(0.0), wid = vec3(1.0), up = vec3(0.0), tall = vec3(1.0);
+    uint layout_ = uint(g.matte.w + 0.5);
+    if (layout_ == 1u) { off = vec3(-1.0, 0.0, 1.0) / 3.0; wid = vec3(1.0 / 3.0); }
+    else if (layout_ == 2u) { off = vec3(1.0, 0.0, -1.0) / 3.0; wid = vec3(1.0 / 3.0); }
+    else if (layout_ == 3u) { off = vec3(-0.375, 0.375, 0.125); wid = vec3(0.25); }
+    // QD-OLED triangles: green across the top half, red and blue side by side below it.
+    else if (layout_ == 4u) { off = vec3(-0.25, 0.0, 0.25); wid = vec3(0.5, 1.0, 0.5); up = vec3(-0.25, 0.25, -0.25); tall = vec3(0.5); }
+    // Which way the display's pixels run across the phosphor, and up it, and how far one pixel
+    // reaches each way there.
+    float across = v.step_x.x >= 0.0 ? 1.0 : -1.0, upward = v.step_y.y <= 0.0 ? 1.0 : -1.0;
+    float fx = max(abs(v.step_x.x), 1e-9), fy = max(abs(v.step_y.y), 1e-9);
+    // The stripes' period across and the rows' period up, in pixels here. Each is drawn with
+    // its share of contrast from `waveSlowness` and the sliders; the rest is the even average over a whole triad
+    // across, or a whole row up, which has no pattern to beat at all.
+    // How slow the waves are here, and how much of them is kept: of their brightness by the
+    // "Slow wave contrast" slider (maps.w), of their colour by "Slow wave colour" (sky.w).
+    float period_x = g.mask.x / fx, period_y = g.mask.y / fy;
+    float slow_x = waveSlowness(period_x), slow_y = waveSlowness(period_y);
+    // "Fine lines only" (sun_col.w): the rows are drawn even (no horizontal pattern at all), and
+    // wherever the stripes are too fine for the pixels (a triad under 2.5 pixels, fading back to
+    // the real stripes by 3.5) they are replaced by plain lines a pixel apart. Their contrast is
+    // what the stripes' main wave keeps through the slot's width and the pixel's (or subpixel's)
+    // footprint, worked out from the sizes alone, so it is the same everywhere and nothing can
+    // draw a ring. The sliders don't apply then.
+    bool no_wide = g.sun_col.w > 0.5;
+    float cut_x = no_wide ? 1.0 - smoothstep(2.5, 3.5, period_x) : 0.0;
+    bool slow = no_wide || slow_x > 0.0 || slow_y > 0.0;
+    float mean_w = 0.5 * g.mask.x, mean_h = 0.5 * g.mask.y;
+    vec3 across_only = vec3(0.0), up_only = vec3(0.0), even = vec3(0.0);
+    float cols = g.mask2.z, rows = g.mask2.w;
+    float cf = v.cf, rf = v.rf;
+    int c0 = int(round(cf));
+    float n2 = g.glass.y * g.glass.y, lsum = max(g.lm.x + g.lm.y + g.lm.z, 1e-20);
+    float spread = g.matte.y > 0.0 ? glowSpread(GLOW_WIDTH * g.mask.z / max(v.px, 1e-9)) : 1.0;
+    vec3 sum = vec3(0.0);
+    // Columns far enough either side for the widest weighting to be covered.
+    float widest = max(((layout_ == 0u ? 0.5 : 1.5) * max(max(wid.x, wid.y), wid.z) + max(max(abs(off.x), abs(off.y)), abs(off.z))) * fx,
+                       slow ? 2.0 * mean_w : 0.0);
+    int reach = int(ceil(widest / g.mask.x + 0.5));
+    for (int col = c0 - reach; col <= c0 + reach; col++) {
+        if (col < 0 || col >= int(cols)) continue;
+        float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+        int r0 = int(round(rf - stag));
+        for (int row = r0 - (slow ? 2 : 1); row <= r0 + (slow ? 2 : 1); row++) {
+            if (row < 0 || row >= int(rows)) continue;
+            for (uint gun = 0u; gun < 3u; gun++) {
+                uint id = (uint(row) * uint(cols) + uint(col)) * 3u + gun;
+                float light = light_avg[id].x;
+                if (light <= 0.0) continue;
+                // Where it is seen and its size, its top and bottom stopped at one height as in
+                // emit.comp, worked out once for all pixels (slot_seen).
+                vec4 seen_ = slot_seen[id];
+                if (seen_.w <= 0.0) continue;
+                vec2 at = seen_.xy;
+                float hu = seen_.z, hv = seen_.w;
+                float cx = v.p.x + across * off[gun] * fx, hw = 0.5 * wid[gun] * fx;
+                // Share of the pixel's (or subpixel's) width the slot covers.
+                float ox = layout_ == 0u ? max(min(cx + hw, at.x + hu) - max(cx - hw, at.x - hu), 0.0) / (2.0 * hw)
+                                         : triBelow(at.x + hu, cx, 3.0 * hw) - triBelow(at.x - hu, cx, 3.0 * hw);
+                float cy = v.p.y + upward * up[gun] * fy, hh = 0.5 * tall[gun] * fy;
+                float oy = max(min(cy + hh, at.y + hv) - max(cy - hh, at.y - hv), 0.0) / (2.0 * hh);
+                // The even average: the slot's share of a triangle a triad wide each side across, a
+                // row each side up. A plain box one triad wide would ripple wherever the stripes'
+                // spacing differs a little from the pitch, and draw faint rings of its own.
+                float oxm = slow ? triBelow(at.x + hu, v.p.x, 2.0 * mean_w) - triBelow(at.x - hu, v.p.x, 2.0 * mean_w) : 0.0;
+                float oym = slow ? triBelow(at.y + hv, v.p.y, 2.0 * mean_h) - triBelow(at.y - hv, v.p.y, 2.0 * mean_h) : 0.0;
+                if ((ox <= 0.0 && oxm <= 0.0) || (oy <= 0.0 && oym <= 0.0)) continue;
+                float radiance = light / (4.0 * hu * hv);
+                // The part of the glow that is under a pixel wide stays on the slot (emit.comp).
+                if (spread < 1.0) {
+                    float bright = radiance * v.through / (PI * n2) / (3.0 * max(g.lm[gun] / lsum, 1e-3));
+                    radiance *= 1.0 + (1.0 - spread) * g.matte.y * glowShare(bright);
+                }
+                sum[gun] += radiance * ox * oy;
+                if (slow) {
+                    across_only[gun] += radiance * ox * oym;
+                    up_only[gun] += radiance * oxm * oy;
+                    even[gun] += radiance * oxm * oym;
+                }
+            }
+        }
+    }
+    if (no_wide) {
+        // The main wave of a stripe 2 hu wide in a triad, through a box of the pixel's width
+        // (sinc) or a subpixel's triangle (sinc squared).
+        float t = g.mask.x;
+        vec3 contrast;
+        for (int c = 0; c < 3; c++) {
+            float box = layout_ == 0u ? abs(sincPi(wid[c] * fx / t)) : sincPi(1.5 * wid[c] * fx / t) * sincPi(1.5 * wid[c] * fx / t);
+            contrast[c] = min(2.0 * abs(sincPi(2.0 * g.mask.z / t)) * box, 1.0);
+        }
+        vec3 lines = even * (1.0 + contrast * ((pixel_x & 1) == 0 ? 1.0 : -1.0));
+        sum = mix(across_only, lines, cut_x);
+    } else if (slow) {
+        // Brightness from one mix, colour from the other: each band counts luminance, so the
+        // brightness is their sum.
+        vec3 lit_ = keptWaves(sum, across_only, up_only, even, mix(1.0, g.maps.w, slow_x), mix(1.0, g.maps.w, slow_y));
+        vec3 hue = keptWaves(sum, across_only, up_only, even, mix(1.0, g.sky.w, slow_x), mix(1.0, g.sky.w, slow_y));
+        float y_hue = hue.x + hue.y + hue.z;
+        sum = y_hue > 1e-12 ? hue * ((lit_.x + lit_.y + lit_.z) / y_hue) : lit_;
+    }
+    return sum * v.through / (PI * n2);
+}
+
+// "Fine lines only": the same as exactCoverageAll, adding up only the two sums that mode reads
+// (stripes across with the rows even, and the even average), each only where it shows, and
+// visiting only the columns those reach.
+vec3 exactCoverageFine(GlassView v, int pixel_x) {
+    // Subpixel centres across the pixel and up it, in pixels, and their widths and heights: R G B.
+    vec3 off = vec3(0.0), wid = vec3(1.0), up = vec3(0.0), tall = vec3(1.0);
+    uint layout_ = uint(g.matte.w + 0.5);
+    if (layout_ == 1u) { off = vec3(-1.0, 0.0, 1.0) / 3.0; wid = vec3(1.0 / 3.0); }
+    else if (layout_ == 2u) { off = vec3(1.0, 0.0, -1.0) / 3.0; wid = vec3(1.0 / 3.0); }
+    else if (layout_ == 3u) { off = vec3(-0.375, 0.375, 0.125); wid = vec3(0.25); }
+    // QD-OLED triangles: green across the top half, red and blue side by side below it.
+    else if (layout_ == 4u) { off = vec3(-0.25, 0.0, 0.25); wid = vec3(0.5, 1.0, 0.5); up = vec3(-0.25, 0.25, -0.25); tall = vec3(0.5); }
+    // Which way the display's pixels run across the phosphor, and up it, and how far one pixel
+    // reaches each way there.
+    float across = v.step_x.x >= 0.0 ? 1.0 : -1.0, upward = v.step_y.y <= 0.0 ? 1.0 : -1.0;
+    float fx = max(abs(v.step_x.x), 1e-9), fy = max(abs(v.step_y.y), 1e-9);
+    // The stripes' period across and the rows' period up, in pixels here. Each is drawn with
+    // its share of contrast from `waveSlowness` and the sliders; the rest is the even average over a whole triad
+    // across, or a whole row up, which has no pattern to beat at all.
+    // How slow the waves are here, and how much of them is kept: of their brightness by the
+    // "Slow wave contrast" slider (maps.w), of their colour by "Slow wave colour" (sky.w).
+    float period_x = g.mask.x / fx, period_y = g.mask.y / fy;
+    float slow_x = waveSlowness(period_x), slow_y = waveSlowness(period_y);
+    // "Fine lines only" (sun_col.w): the rows are drawn even (no horizontal pattern at all), and
+    // wherever the stripes are too fine for the pixels (a triad under 2.5 pixels, fading back to
+    // the real stripes by 3.5) they are replaced by plain lines a pixel apart. Their contrast is
+    // what the stripes' main wave keeps through the slot's width and the pixel's (or subpixel's)
+    // footprint, worked out from the sizes alone, so it is the same everywhere and nothing can
+    // draw a ring. The sliders don't apply then.
+    bool no_wide = g.sun_col.w > 0.5;
+    float cut_x = no_wide ? 1.0 - smoothstep(2.5, 3.5, period_x) : 0.0;
+    bool slow = no_wide || slow_x > 0.0 || slow_y > 0.0;
+    float mean_w = 0.5 * g.mask.x, mean_h = 0.5 * g.mask.y;
+    vec3 across_only = vec3(0.0), up_only = vec3(0.0), even = vec3(0.0);
+    float cols = g.mask2.z, rows = g.mask2.w;
+    float cf = v.cf, rf = v.rf;
+    int c0 = int(round(cf));
+    float n2 = g.glass.y * g.glass.y, lsum = max(g.lm.x + g.lm.y + g.lm.z, 1e-20);
+    float spread = g.matte.y > 0.0 ? glowSpread(GLOW_WIDTH * g.mask.z / max(v.px, 1e-9)) : 1.0;
+    vec3 sum = vec3(0.0);
+    // Which of the four sums the result reads. "Fine lines only" reads the stripes across with
+    // the rows even (across_only) and the even average (even), each only where it shows; the
+    // waves read all four; otherwise only the pattern both ways (sum). Only those are added up,
+    // and only the slots that can reach them are visited.
+    bool need_sum = !no_wide, need_up = slow && !no_wide;
+    bool need_across = no_wide ? cut_x < 1.0 : slow, need_even = no_wide ? cut_x > 0.0 : slow;
+    bool pixel_x_ = need_sum || need_across, mean_x_ = need_up || need_even;
+    bool pixel_y_ = need_sum || need_up, mean_y_ = need_across || need_even;
+    // Columns far enough either side for the widest weighting to be covered.
+    float widest = max(pixel_x_ ? ((layout_ == 0u ? 0.5 : 1.5) * max(max(wid.x, wid.y), wid.z) + max(max(abs(off.x), abs(off.y)), abs(off.z))) * fx : 0.0,
+                       mean_x_ ? 2.0 * mean_w : 0.0);
+    int reach = int(ceil(widest / g.mask.x + 0.5));
+    // Rows: two each side where a row's even average is read, as the slots' positions can sit
+    // far enough off the lattice's rows for the second row to reach.
+    int rreach = mean_y_ ? 2 : 1;
+    for (int col = c0 - reach; col <= c0 + reach; col++) {
+        if (col < 0 || col >= int(cols)) continue;
+        float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+        int r0 = int(round(rf - stag));
+        for (int row = r0 - rreach; row <= r0 + rreach; row++) {
+            if (row < 0 || row >= int(rows)) continue;
+            for (uint gun = 0u; gun < 3u; gun++) {
+                uint id = (uint(row) * uint(cols) + uint(col)) * 3u + gun;
+                float light = light_avg[id].x;
+                if (light <= 0.0) continue;
+                // Where it is seen and its size, its top and bottom stopped at one height as in
+                // emit.comp, worked out once for all pixels (slot_seen).
+                vec4 seen_ = slot_seen[id];
+                if (seen_.w <= 0.0) continue;
+                vec2 at = seen_.xy;
+                float hu = seen_.z, hv = seen_.w;
+                float ox = 0.0, oy = 0.0, oxm = 0.0, oym = 0.0;
+                if (pixel_x_) {
+                    float cx = v.p.x + across * off[gun] * fx, hw = 0.5 * wid[gun] * fx;
+                    // Share of the pixel's (or subpixel's) width the slot covers.
+                    ox = layout_ == 0u ? max(min(cx + hw, at.x + hu) - max(cx - hw, at.x - hu), 0.0) / (2.0 * hw)
+                                       : triBelow(at.x + hu, cx, 3.0 * hw) - triBelow(at.x - hu, cx, 3.0 * hw);
+                }
+                if (pixel_y_) {
+                    float cy = v.p.y + upward * up[gun] * fy, hh = 0.5 * tall[gun] * fy;
+                    oy = max(min(cy + hh, at.y + hv) - max(cy - hh, at.y - hv), 0.0) / (2.0 * hh);
+                }
+                // The even average: the slot's share of a triangle a triad wide each side across, a
+                // row each side up. A plain box one triad wide would ripple wherever the stripes'
+                // spacing differs a little from the pitch, and draw faint rings of its own.
+                if (mean_x_) oxm = triBelow(at.x + hu, v.p.x, 2.0 * mean_w) - triBelow(at.x - hu, v.p.x, 2.0 * mean_w);
+                if (mean_y_) oym = triBelow(at.y + hv, v.p.y, 2.0 * mean_h) - triBelow(at.y - hv, v.p.y, 2.0 * mean_h);
+                if ((ox <= 0.0 && oxm <= 0.0) || (oy <= 0.0 && oym <= 0.0)) continue;
+                float radiance = light / (4.0 * hu * hv);
+                // The part of the glow that is under a pixel wide stays on the slot (emit.comp).
+                if (spread < 1.0) {
+                    float bright = radiance * v.through / (PI * n2) / (3.0 * max(g.lm[gun] / lsum, 1e-3));
+                    radiance *= 1.0 + (1.0 - spread) * g.matte.y * glowShare(bright);
+                }
+                sum[gun] += radiance * ox * oy;
+                across_only[gun] += radiance * ox * oym;
+                up_only[gun] += radiance * oxm * oy;
+                even[gun] += radiance * oxm * oym;
+            }
+        }
+    }
+    if (no_wide) {
+        // The main wave of a stripe 2 hu wide in a triad, through a box of the pixel's width
+        // (sinc) or a subpixel's triangle (sinc squared).
+        float t = g.mask.x;
+        vec3 contrast;
+        for (int c = 0; c < 3; c++) {
+            float box = layout_ == 0u ? abs(sincPi(wid[c] * fx / t)) : sincPi(1.5 * wid[c] * fx / t) * sincPi(1.5 * wid[c] * fx / t);
+            contrast[c] = min(2.0 * abs(sincPi(2.0 * g.mask.z / t)) * box, 1.0);
+        }
+        vec3 lines = even * (1.0 + contrast * ((pixel_x & 1) == 0 ? 1.0 : -1.0));
+        sum = mix(across_only, lines, cut_x);
+    } else if (slow) {
+        // Brightness from one mix, colour from the other: each band counts luminance, so the
+        // brightness is their sum.
+        vec3 lit_ = keptWaves(sum, across_only, up_only, even, mix(1.0, g.maps.w, slow_x), mix(1.0, g.maps.w, slow_y));
+        vec3 hue = keptWaves(sum, across_only, up_only, even, mix(1.0, g.sky.w, slow_x), mix(1.0, g.sky.w, slow_y));
+        float y_hue = hue.x + hue.y + hue.z;
+        sum = y_hue > 1e-12 ? hue * ((lit_.x + lit_.y + lit_.z) / y_hue) : lit_;
+    }
+    return sum * v.through / (PI * n2);
+}
+
+vec3 exactCoverage(GlassView v, int pixel_x) {
+    return g.sun_col.w > 0.5 ? exactCoverageFine(v, pixel_x) : exactCoverageAll(v, pixel_x);
+}
+
+// Pale phosphor stripes and black matrix at a point on the inside of the glass.
+vec3 phosphorBody(vec2 p, float px) {
+    float cols = g.mask2.z, rows = g.mask2.w;
+    float cf, rf;
+    latticeAt(p, cf, rf);
+    int c0 = int(round(cf));
+    vec3 sum = vec3(0.0);
+    // Grains show once one covers about a pixel. Stripes run on up the screen, so only
+    // their width matters here, and the powder lies over the whole of them.
+    float grain = clamp(9.0e-6 / px - 0.3, 0.0, 1.0);
+    for (int col = c0 - 1; col <= c0 + 1; col++) {
+        if (col < 0 || col >= int(cols)) continue;
+        float stag = (g.aim.w > 0.5 && (col & 1) == 1) ? 0.5 : 0.0;
+        int row = clamp(int(round(rf - stag)), 0, int(rows) - 1);
+        for (uint gun = 0u; gun < 3u; gun++) {
+            uint id = (uint(row) * uint(cols) + uint(col)) * 3u + gun;
+            Dot d = dots[id];
+            if (d.hu <= 0.0) continue;
+            float rough = grain > 0.0 ? grain * 0.05 * d.hu * noise2(p / 1.8e-5, gun) : 0.0;
+            float kx = clamp((d.hu - abs(p.x - d.cx - dot_shown[id].x) + rough) / px + 0.5, 0.0, 1.0);
+            if (kx <= 0.0) continue;
+            vec3 tint = gun == 0u ? vec3(0.78, 0.60, 0.58) : gun == 1u ? vec3(0.62, 0.72, 0.58) : vec3(0.58, 0.60, 0.74);
+            // Each stripe is brighter than the even coat, because the coat's average
+            // includes the black matrix.
+            tint *= g.bezel.w * g.mask.x / (6.0 * d.hu);
+            sum += tint * kx * (grain > 0.0 ? mix(1.0, powder(p, gun), grain * 0.8) : 1.0);
+        }
+    }
+    return sum;
+}
+
+// The faceplate: mirror off the front, a fainter one off the back, and the
+// phosphor layer seen through the tinted glass.
+
+// Where on the outer glass the room's light comes in to reach the phosphor this ray lands on.
+// The lip's shadow falls on the phosphor, so that is where it has to be tested from.
+vec3 phosphorLightPoint(vec3 hit, vec3 dir) {
+    vec3 N = nOut(hit.xy);
+    if (dot(N, dir) > 0.0) N = -N;
+    float ci = -dot(dir, N), sn = sqrt(max(1.0 - ci * ci, 0.0)) / g.glass.y, ct = sqrt(max(1.0 - sn * sn, 0.0));
+    vec3 td = normalize(dir / g.glass.y + (ci / g.glass.y - ct) * N);
+    vec3 inner = hit + td * ((zIn(hit.xy) - hit.z) / td.z);
+    vec3 L;
+    float reach;
+    if (dot(lightFrom(inner, L, reach), vec3(1.0)) <= 0.0) return hit;
+    vec3 inside = refract(-L, N, 1.0 / g.glass.y);
+    if (dot(inside, inside) < 0.5 || inside.z >= -1e-3) return hit;
+    return inner - inside * ((inner.z - hit.z) / inside.z);
+}
+
+vec3 shadeGlass(vec3 hit, vec3 dir, float t, float f, vec3 seen, inout vec3 bands) {
+    vec3 N = nOut(hit.xy);
+    if (dot(N, dir) > 0.0) N = -N;
+    // Pressed glass is never quite flat, which keeps reflections from looking CG.
+    vec2 q = hit.xy;
+    vec2 wave = vec2(sin(q.x * 37.0 + 1.3 * sin(q.y * 23.0)) + 0.5 * sin(q.y * 61.0 + q.x * 17.0),
+                     sin(q.y * 41.0 + 1.1 * sin(q.x * 19.0)) + 0.5 * sin(q.x * 59.0 - q.y * 13.0));
+    vec3 Nw = normalize(N + vec3(wave, 0.0) * 0.0006);
+    float ci = -dot(dir, Nw);
+    float sn = sqrt(max(1.0 - ci * ci, 0.0)) / g.glass.y;
+    float ct = sqrt(max(1.0 - sn * sn, 0.0));
+    if (skip_room || !ON(6u)) {
+        // Only the light the glass returns to the phosphor changes with the picture.
+        if (g.feat0.x > 0.5 && ON(7u)) bands += throughGlass(hit, dir, N, HAL_OFF, HAL_W, HAL_H, ci, ct);
+        return vec3(0.0);
+    }
+    float F = fresnel(ci, ct, 1.0, g.glass.y);
+    vec3 r = reflect(dir, Nw);
+    // Faint film of dust and handling on the surface widens the highlight.
+    float film_ = 0.02 + 0.05 * smoothstep(0.2, 0.9, 0.5 + 0.25 * (sin(q.x * 83.0 + q.y * 31.0) + sin(q.y * 97.0 - q.x * 43.0)));
+    vec3 mirror = ON(16u) ? envRough(hit, r, 0.07) : s_room_lobe;
+    // A matte face spreads what it reflects into a haze with no shapes left in it.
+    float matte = g.matte.x;
+    if (matte > 0.0) mirror = mix(mirror, s_room_lobe, matte);
+    // The cabinet lip beside it. A reflection still inside the opening when it
+    // reaches the front of the panel can't touch the lip, so most pixels skip the ray.
+    bool towards_lip = true;
+    if (r.z > 0.0) {
+        vec2 out_at = abs(hit.xy + r.xy * ((g.cab2.y - hit.z) / r.z));
+        towards_lip = out_at.x > g.cab4.z - 0.03 || out_at.y > g.cab4.w - 0.03;
+    }
+    if (towards_lip && ON(15u)) {
+        extra_rays += 1u;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, M_BEZEL, hit + N * 1e-5, 1e-5, r, 0.3);
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            // The plain plastic is enough here: this is a reflection of a dark lip.
+            Surf ls = cabinetHit(rq, 0u);
+            vec3 bh = hit + r * rayQueryGetIntersectionTEXT(rq, true);
+            vec3 Nl = dot(ls.n, r) > 0.0 ? -ls.n : ls.n;
+            mirror = lit(g.bezel.xyz, g.glass.w, 0.0, Nl, r, bh, ls.E + ls.scr * LIP_SCREEN_SHARE, ls.lamp);
+        }
+    }
+    // Light the glass returned to the phosphor.
+    if (g.feat0.x > 0.5 && ON(7u)) bands += throughGlass(hit, dir, N, HAL_OFF, HAL_W, HAL_H, ci, ct);
+
+    vec3 td = normalize(dir / g.glass.y + (ci / g.glass.y - ct) * N);
+    vec3 inner = hit + td * ((zIn(hit.xy) - hit.z) / td.z);
+    float path = length(inner - hit);
+    // Light through the glass, onto the phosphor and back. The tint is the
+    // glass's own, a slight grey green.
+    vec3 tint = exp(-g.glass.z * 2.0 * path * vec3(1.14, 0.96, 1.06));
+    // Seen from afar the stripes average into an even pale coat. They fade in only
+    // once each triad spans enough pixels to be drawn without shimmer, and their
+    // average matches the even coat, so nothing changes brightness on the way.
+    float px_size = t / f / max(ci, 0.2);
+    float triad = g.mask.x / max(px_size, 1e-6);
+    float near = clamp((triad - 6.0) / 6.0, 0.0, 1.0);
+    near = near * near * (3.0 - 2.0 * near);
+    vec3 powder = g.bezel.w * vec3(0.646, 0.642, 0.640);
+    // Past the coated area the inside of the glass is black: the border around the picture,
+    // on the same layer as the phosphor and seen through the same glass. From afar it is one
+    // clean edge. Close up it runs around whole stripes, which stop by themselves.
+    float round_ = g.screen_edge.z - BLACK_BORDER;
+    vec2 over = abs(inner.xy) - (g.screen_edge.xy - BLACK_BORDER) + round_;
+    float soft = max(px_size, 1e-5);
+    float coated = 1.0 - smoothstep(-soft, soft, length(max(over, vec2(0.0))) + min(max(over.x, over.y), 0.0) - round_);
+    powder = mix(vec3(0.012), powder, coated);
+    if (near > 0.0 && ON(14u)) {
+        // Stripes end at one height, top and bottom.
+        float ends = 1.0 - smoothstep(-soft, soft, abs(inner.y) - (g.screen_edge.y - BLACK_BORDER));
+        powder = mix(powder, mix(vec3(0.012), max(phosphorBody(inner.xy, px_size * 1.5), vec3(0.012)), ends), near);
+    }
+    vec3 L; float reach;
+    vec3 power = lightFrom(hit, L, reach) * g.light.y * seen * max(dot(N, L), 0.0);
+    // The room's light on the phosphor doesn't depend on the place on the screen, or the edges of
+    // what lights it would show on the pixels and look like a reflection. That belongs to the glass.
+    vec3 inside = powder * tint * (1.0 - F) * (1.0 - F) * (s_room_lobe * 1.5 + power);
+    return mirror * F * g.room.y + inside;
+}
+
+// True when a ray through this film position meets the glass before the cabinet.
+bool seesGlass(vec2 px) {
+    vec2 c = (px - vec2(g.cam_right.w, g.cam_up.w) * 0.5) / g.cam_pos.w;
+    vec3 d = normalize(g.cam_fwd.xyz + g.cam_right.xyz * c.x - g.cam_up.xyz * c.y);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT, M_GLASS_OUT | M_BEZEL | M_FUNNEL, g.cam_pos.xyz, 1e-3, d, 30.0);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT
+        && rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) == 0u;
+}
+
+// A faint, thin glow just outside the picture, from the picture beside it. It adds only
+// to what lies beyond the edge of the opening, so the contrast of the picture is untouched,
+// and it reads one small map, so it costs no rays.
+vec3 screenEdgeGlow(vec2 p) {
+    vec2 half_ = g.screen_edge.xy;
+    float r = g.screen_edge.z;
+    vec2 q = abs(p) - half_ + r;
+    // The last lit phosphor is the width of the black border back from the opening.
+    float d = max(length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r, 0.0) + BLACK_BORDER;
+    float fall = 0.8 * exp(-d / 0.0015) + 0.2 * exp(-d / 0.005);
+    if (fall < 0.01) return vec3(0.0);
+    vec2 beside = clamp(p, -half_ + 0.004, half_ - 0.004);
+    return mapRead(LOW1_OFF, LOW1_W, LOW1_H, beside / g.maps.xy * 0.5 + 0.5, false) / PI * fall * g.screen_edge.w;
+}
+
+// Eye persistence: the last few frames at a pixel, in a ring of 8, each by the tube time it
+// drew (eyeW: light per second of the window, however uneven the frames, v0.8.119).
+vec3 eyeSum(uint idx, uint frame_size, uint slot, uint count) {
+    vec3 sum = vec3(0.0);
+    for (uint n = 0u; n < count; n++) {
+        uint o = idx + frame_size * ((slot + 8u - n) % 8u);
+        sum += eyeW(n) * vec3(history[o], history[o + 1u], history[o + 2u]);
+    }
+    return sum;
+}
+
+// Moire: the phosphor stripes and rows beating against a camera's sensor. It is worked out
+// as two gratings, so its lines are smooth and stay fine at any distance. They follow the
+// real positions on the curved glass, and each colour's stripes sit a third of a triad
+// apart, which gives the lines their faint rainbow. Sampling the phosphors at the pixels
+// would give beats whose width depends on chance ratios, some of them wide bands.
+vec3 moire(vec3 hit, vec2 pixel, float along, float f, int w, int h) {
+    float triad = g.mask.x * f / max(along, 1e-3);
+    float show = g.maps.z * (1.0 - smoothstep(2.6, 4.5, triad));
+    if (show <= 0.0) return vec3(1.0);
+    float lines = h / 170.0;  // Width of one line, about 6 pixels on a 1000 pixel picture.
+    vec2 c = pixel - vec2(w, h) * 0.5;
+    float centre = g.mask.x * f / max(length(g.cam_pos.xyz), 1e-3);
+    float stripes = hit.x / g.mask.x - c.x / centre;
+    float rows = hit.y / g.mask.y + c.y * g.mask.x / (g.mask.y * centre);
+    // A tilted view packs the lines closer than pixels can show, so they fade out there.
+    show *= 1.0 - smoothstep(0.06, 0.2, abs(1.0 / triad - 1.0 / centre));
+    float a = stripes + (c.x + 0.13 * c.y) / lines;
+    float b = 0.5 * (rows + (c.y - 0.1 * c.x) / (lines * 1.4));
+    float cross_ = cos(6.2831853 * b);
+    return 1.0 + show * vec3(cos(6.2831853 * a), cos(6.2831853 * (a + 0.3333)), cos(6.2831853 * (a + 0.6667))) * (0.75 + 0.25 * cross_);
+}
+
+bool meetsBox(vec3 o, vec3 d, float reach) {
+    vec3 a = (g.box_min.xyz - o) / d, b = (g.box_max.xyz - o) / d;
+    vec3 near_ = min(a, b), far_ = max(a, b);
+    float t0 = max(max(near_.x, near_.y), max(near_.z, 0.0)), t1 = min(min(far_.x, far_.y), min(far_.z, reach));
+    return t0 <= t1;
+}
+
+// Share of the sun or lamp reaching a surface the camera sees. Rays start from spots
+// spread across the pixel's width and aim across the bulb or the sun's disc, so an edge is
+// as sharp or as soft as the light makes it, at any zoom. Only the set casts shadows, so a
+// ray that misses the box around it needs no tracing. One ray answers both questions: the
+// shell reports itself on the way past, and anything solid ends the ray.
+vec3 lightShare(vec3 hit, vec3 N, vec3 dir, float along, float f, uint me) {
+    if (dot(N, dir) > 0.0) N = -N;
+    vec3 L; float reach;
+    vec3 power = lightFrom(hit, L, reach);
+    if (dot(power, vec3(1.0)) <= 0.0 || dot(N, L) <= 0.0) return vec3(0.0);
+    vec3 U = normalize(cross(abs(N.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0), N)), V = cross(N, U);
+    float px = along / f, count = g.light.z;
+    vec3 now = vec3(0.0);
+    uint hash = pcg(me), sent = 0u;
+    vec2 turn = vec2(hash & 0xffffu, hash >> 16) / 65536.0;
+    for (float k = 0.0; k < count; k += 1.0) {
+        vec2 a = fract(lds(k + mod(g.frame.z, 4096.0) * count) + turn), b = fract(lds(k * 3.0 + mod(g.frame.z, 4096.0) * count + 17.0) + turn.yx);
+        vec3 from = hit + N * 0.0012 + (U * (a.x - 0.5) + V * (a.y - 0.5)) * px;
+        vec3 d = towardsLight(L, reach, b);
+        vec3 passed = vec3(1.0);
+        if (meetsBox(from, d, reach)) {
+            sent += 1u;
+            rayQueryEXT q;
+            rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT, M_BEZEL | M_FUNNEL | M_GLASS_OUT | M_SHELL, from, 1e-6, d, reach);
+            float walls = 0.0;
+            while (rayQueryProceedEXT(q)) walls += 1.0;
+            bool blocked = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+            // Clear plastic takes some of the light and casts no hard shadow, and takes its
+            // colour. Frosted plastic also spreads light into what would be deep shadow.
+            if (walls > 0.0) passed = pow(g.case_col.xyz * 0.84 * (1.0 - 0.5 * g.case2.y), vec3(min(walls, 4.0)));
+            if (blocked) passed = walls > 0.0 ? sqrt(g.case_col.xyz) * g.case2.y * 0.6 : vec3(0.0);
+        }
+        now += passed;
+    }
+    if (sent > 0u) atomicAdd(rays[4], sent);
+    return now / count;
+}
+
+void main() {
+    int w = int(g.cam_right.w), h = int(g.cam_up.w);
+    // The half pass shades one pixel of each two by two block, a different one each frame so
+    // the block's light averages over all four.
+    bool half_pass = pc.mode == 1u;
+    // Room upscaled: the room pass shades only the room, at render size; the picture pass draws
+    // the screen at full size and takes the upscaled room.
+    bool low_pass = pc.mode == 2u;
+    bool room_only = half_pass || low_pass;
+    bool upscaled = SPEC(g.upscale[0].w, float(SPEC_UPSCALE)) > 0.5 && !room_only && pc.mode != 3u;
+    if (low_pass) { w = int(g.upscale[1].w); h = int(g.upscale[2].w); }
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, int(pc.row0));
+    ivec2 ip = block;
+    if (half_pass) {
+        uint turn = uint(g.frame.z) & 3u;
+        ip = min(block * 2 + ivec2(turn & 1u, turn >> 1), ivec2(w, h) - 1);
+        if (block.x * 2 >= w || block.y * 2 >= h) return;
+    }
+    if (ip.x >= w || ip.y >= h) return;
+    uint half_at = uint((ip.y >> 1) * ((w + 1) >> 1) + (ip.x >> 1)) * 2u;
+    s_room_lobe = plane_rough[GRID * GRID].xyz;
+    uint idx = uint(ip.y * w + ip.x) * 3u;
+    uint frame_size = uint(w * h) * 3u;
+    float f = low_pass ? g.upscale[4].z : g.cam_pos.w;
+    vec2 c0 = (vec2(ip) + 0.5 - vec2(w, h) * 0.5) / f;
+    vec3 flat_dir = normalize(g.cam_fwd.xyz + g.cam_right.xyz * c0.x - g.cam_up.xyz * c0.y);
+    float cos_cam = dot(flat_dir, g.cam_fwd.xyz);
+    float omega = cos_cam * cos_cam * cos_cam / (f * f);
+    // A different spot inside the pixel each frame, averaged below, smooths the
+    // model's edges and fine detail. The film is unaffected.
+    vec2 c = c0 + (low_pass ? g.upscale[4].xy : g.feat1.xy) / f;
+    vec3 dir = normalize(g.cam_fwd.xyz + g.cam_right.xyz * c.x - g.cam_up.xyz * c.y);
+
+    // Phosphor light from the film, radiance in cd/m2 per band.
+    vec3 direct = low_pass ? vec3(0.0) : vec3(float(film[idx]), float(film[idx + 1u]), float(film[idx + 2u])) / FILM_FIX / omega;
+    // Eye persistence: the last few frames, in a ring of 8, each by the tube time it drew
+    // (eyeW; the oldest by its part of the window).
+    uint slot = uint(g.cam_fwd.w), count = uint(ceil(g.misc.z));
+    if (!room_only) for (uint k = 0u; k < 3u; k++) history[idx + frame_size * slot + k] = direct[k];
+    // The sum is only read where the glass shows.
+    vec3 screen = vec3(0.0);
+    bool summed = false;
+    vec3 bands = vec3(0.0);
+
+    // Follow the camera ray through any clear walls to the first solid surface.
+    vec3 room = vec3(0.0), T = vec3(1.0), org = g.cam_pos.xyz;
+    uint me_ = uint(ip.y * w + ip.x);
+    // Still shading kept: three pixels in four keep the room's shading this frame, a different
+    // one of each two by two shaded afresh each frame. A pixel whose ray crosses a box where the
+    // scene may change is always shaded afresh.
+    if (g.reuse.x > 0.5 && g.feat1.z > 0.5 && !half_pass) {
+        skip_room = ((uint(ip.x) & 1u) + 2u * (uint(ip.y) & 1u)) != (uint(g.frame.z) & 3u);
+        for (int b = 0; b < int(g.reuse.y) && skip_room; b++) {
+            vec3 a = (g.wake_min[b].xyz - g.cam_pos.xyz) / dir, c_ = (g.wake_max[b].xyz - g.cam_pos.xyz) / dir;
+            vec3 lo3 = min(a, c_), hi3 = max(a, c_);
+            if (max(max(lo3.x, lo3.y), max(lo3.z, 0.0)) <= min(min(hi3.x, hi3.y), hi3.z)) skip_room = false;
+        }
+    }
+    // The room comes upscaled, except behind frosted plastic (clearWall turns this off there).
+    if (upscaled) skip_room = true;
+    // The first surface the ray stops at, for the upscaler's depth and motion.
+    vec3 first_at = vec3(0.0);
+    bool got_first = false;
+    vec3 seen = vec3(shade[me_ * 3u], shade[me_ * 3u + 1u], shade[me_ * 3u + 2u]);
+    bool shadows = g.feat3.z > 0.5;
+    float near_t = 1e-3, along = 0.0;
+    bool solid = false, on_glass = false, facing_screen = false;
+    vec3 glass_hit = vec3(0.0), glass_dir = vec3(0.0, 0.0, -1.0);
+    vec2 front_at = vec2(0.0);
+    const int MAX_CLEAR = 11;
+    float clear_t[MAX_CLEAR];
+    uint clear_prim[MAX_CLEAR];
+    vec2 clear_bc[MAX_CLEAR];
+    uint clear_obj[MAX_CLEAR];
+    // What lies in front of the first frosted wall, and how far the light behind it spread.
+    bool frosted = false;
+    vec3 front_room = vec3(0.0), front_live = vec3(0.0);
+    float bend_t = 0.0, bend_s = 0.0, late2 = 0.0, path_end = 1.0, wall_dist = 0.0;
+    bool bent_once = false, reused = false, has_past = false;
+    vec3 past = vec3(0.0), past_front = vec3(0.0);
+    // With the camera still, what lies behind the frost barely changes, so most pixels keep
+    // last frame's and the rest take their turn.
+    bool may_reuse = g.case2.w > 0.5 && g.case2.z > 0.5;
+    if (may_reuse) {
+        uint turn_ = uint(g.frame.z);
+        may_reuse = g.case2.w > 1.5 ? ((uint(ip.x) & 1u) + 2u * (uint(ip.y) & 1u) + turn_) % 4u != 0u : ((uint(ip.x + ip.y) + turn_) & 1u) != 0u;
+    }
+    for (int layer = 0; layer < 12 && !solid; layer++) {
+        if (layer > 0) extra_rays += 1u;
+        // The shell's walls are reported on the way and the first solid thing ends the
+        // ray, so one ray covers every wall it passes through.
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, M_GLASS_OUT | M_BEZEL | M_FUNNEL | M_SHELL | M_ROOM, org, near_t, dir, 120.0);
+        int clears = 0;
+        while (rayQueryProceedEXT(q)) {
+            uint cand = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+            uint cand_prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+            // Of the front panel only the bare plastic is see-through, not what is printed on it.
+            if (cand == 2u && (corners[cand_prim * 3u] & 63u) != 0u) {
+                rayQueryConfirmIntersectionEXT(q);
+                continue;
+            }
+            float ct_ = rayQueryGetIntersectionTEXT(q, false);
+            // Kept in order, nearest first.
+            int at = clears;
+            while (at > 0 && clear_t[at - 1] > ct_) at--;
+            if (at >= MAX_CLEAR) continue;
+            clears = min(clears + 1, MAX_CLEAR);
+            for (int m = clears - 1; m > at; m--) {
+                clear_t[m] = clear_t[m - 1];
+                clear_prim[m] = clear_prim[m - 1];
+                clear_bc[m] = clear_bc[m - 1];
+                clear_obj[m] = clear_obj[m - 1];
+            }
+            clear_t[at] = ct_;
+            clear_obj[at] = cand;
+            clear_prim[at] = cand_prim;
+            clear_bc[at] = rayQueryGetIntersectionBarycentricsEXT(q, false);
+        }
+        bool none = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+        float t = none ? 1e9 : rayQueryGetIntersectionTEXT(q, true);
+        // The walls of the room, in front of whatever the ray found.
+        float wall_at; uint wall_k;
+        bool to_wall = roomWall(org, dir, wall_at, wall_k) && wall_at < t;
+        float end_t = to_wall ? wall_at : t;
+        // Room at half resolution: what the first surface on the ray is, how far, and which way
+        // it faces. The half pass records it with its room light; the full pass takes that light
+        // where its own first surface matches, and then skips the room's shading.
+        if (layer == 0 && g.reuse.z > 0.5 && !(skip_room && !half_pass)) {
+            float key_t = -1.0, key_obj = 0.0;
+            vec3 key_n = vec3(0.0);
+            if (clears > 0 && clear_t[0] < end_t) {
+                key_t = clear_t[0];
+                key_obj = 100.0 + float(clear_obj[0]);
+                key_n = surfGeom(clear_prim[0], clear_bc[0], clear_obj[0] == 2u ? 0u : uint(g.conv.w)).n;
+            } else if (to_wall) {
+                key_t = wall_at;
+                key_obj = 200.0 + float(wall_k);
+                key_n = wallNormal(wall_k);
+            } else if (!none) {
+                uint o_ = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+                key_t = t;
+                key_obj = 1.0 + float(o_);
+                key_n = o_ == 0u ? nOut((org + dir * t).xy) : o_ == 5u ? vec3(0.0, 1.0, 0.0) : cabinetHit(q, o_ == 2u ? 0u : uint(g.conv.z)).n;
+            }
+            if (dot(key_n, dir) > 0.0) key_n = -key_n;
+            if (half_pass) {
+                room_half[half_at + 1u] = vec4(key_n, key_obj);
+                room_half[half_at].w = key_t;
+            } else if (key_t > 0.0) {
+                vec4 kb = room_half[half_at], nb = room_half[half_at + 1u];
+                if (nb.w == key_obj && kb.w > 0.0 && abs(kb.w - key_t) < 0.02 * key_t && dot(nb.xyz, key_n) > 0.97) {
+                    use_half = true;
+                    skip_room = true;
+                    half_room = kb.xyz;
+                }
+            }
+        }
+        path_end = along + min(end_t, 6.0);
+        float last_t = -1.0;
+        bool bent = false;
+        for (int c = 0; c < clears && clear_t[c] < end_t; c++) {
+            // Two triangles meeting at an edge both report it.
+            if (clear_t[c] - last_t < 2e-5) continue;
+            // So little light gets back through the walls so far that nothing further on can
+            // change the pixel: stop shading walls.
+            if (max(T.r, max(T.g, T.b)) < T_CUT) break;
+            last_t = clear_t[c];
+            vec3 at_ = org + dir * clear_t[c];
+            live_t = T;
+            float spread = 0.0;
+            if (ON(10u)) clearWall(at_, dir, surfGeom(clear_prim[c], clear_bc[c], clear_obj[c] == 2u ? 0u : uint(g.conv.w)), (along + clear_t[c]) / f, frosted, T, room, spread);
+            if (spread > 0.0 && !bent_once) {
+                if (!frosted) {
+                    frosted = true;
+                    front_room = room;
+                    front_live = live_;
+                    wall_dist = length(at_ - g.cam_pos.xyz);
+                    // The picture pass shades what lies behind frost itself, at full size.
+                    if (low_pass) {
+                        reused = true;
+                        bent = true;
+                        break;
+                    }
+                    if (g.case2.z > 0.5) has_past = frostHistory(at_, w, h, past, past_front);
+                    if (!ON(20u)) {
+                        reused = true;
+                        bent = true;
+                        break;
+                    }
+                    if (may_reuse && has_past) {
+                        reused = true;
+                        bent = true;
+                        break;
+                    }
+                }
+                // The rough wall turns the ray, so what is close stays sharp and what is far
+                // dissolves, at each object's own edges. Everything beyond needs one new ray.
+                bend_t = along + clear_t[c];
+                bend_s = spread;
+                bent_once = true;
+                along += clear_t[c];
+                org = at_;
+                dir = bendThrough(dir, vec2(ip), spread);
+                near_t = 2e-5;
+                bent = true;
+                break;
+            } else if (spread > 0.0) {
+                // Further walls only soften what is beyond them, which the frost pass can do.
+                float d_ = spread * (path_end - (along + clear_t[c]));
+                late2 += d_ * d_;
+            }
+        }
+        if (reused) break;
+        if (bent) continue;
+        // Nor the surface behind them.
+        if (max(T.r, max(T.g, T.b)) < T_CUT && !upscaled) {
+            solid = true;
+            break;
+        }
+        live_t = T;
+        // Where nothing lit is seen, a pixel on an edge still needs its share for the
+        // frames its jitter lands on the set.
+        // Behind frost the sun or lamp comes from the bake, in the plastic's colour: no shadow
+        // rays, so no noise from them.
+        bool baked = frosted;
+        blurred_view = baked;
+        // Detail finer than the frost's blur where the ray lands fades out, as it does with distance.
+        float blur_at = baked ? bend_s * max(along + end_t - bend_t, 0.0) : 0.0;
+        vec3 through = g.case_col.xyz * 0.84 * (1.0 - 0.5 * g.case2.y);
+        if (shadows && !baked && (to_wall || none) && !upscaled) {
+            vec3 v = mix(seen, vec3(dir.y < 0.0 ? 1.0 : 0.0), g.light.w);
+            shade[me_ * 3u] = v.x; shade[me_ * 3u + 1u] = v.y; shade[me_ * 3u + 2u] = v.z;
+        }
+        if (to_wall) {
+            if (!got_first) { first_at = org + dir * wall_at; got_first = true; }
+            if (ON(11u)) room += T * shadeWall(org + dir * wall_at, wall_k, max((along + wall_at) / f, blur_at));
+            solid = true;
+            continue;
+        }
+        if (none) break;
+        uint obj = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
+        vec3 hit = org + dir * t;
+        along += t;
+        float px = max(along / f, blur_at);
+        // The plane has one side. From below the camera looks up through it.
+        if (obj == 5u && dir.y > 0.0) {
+            org = hit;
+            near_t = 2e-4;
+            continue;
+        }
+        solid = true;
+        if (!got_first) { first_at = hit; got_first = true; }
+        if ((obj == 0u || obj == 2u) && dir.z < 0.0 && T == vec3(1.0)) { facing_screen = true; front_at = hit.xy; }
+        Surf cs;
+        vec3 lit_n = vec3(0.0, 1.0, 0.0);
+        if (obj == 0u) lit_n = nOut(hit.xy);
+        else if (obj != 5u) {
+            cs = cabinetHit(q, obj == 2u ? 0u : uint(g.conv.z));
+            lit_n = cs.n;
+        }
+        if (baked) {
+            if (obj == 5u) {
+                float plane_seen;
+                vec3 unused_;
+                planeE(hit.xz, plane_seen, unused_);
+                seen = vec3(plane_seen) * through;
+            } else if (obj != 0u) {
+                seen = cs.lamp * through;
+            }
+        } else if (shadows && !skip_room && ON(9u)) {
+            seen = mix(seen, lightShare(obj == 0u ? phosphorLightPoint(hit, dir) : hit, lit_n, dir, along, f, me_), g.light.w);
+            shade[me_ * 3u] = seen.x; shade[me_ * 3u + 1u] = seen.y; shade[me_ * 3u + 2u] = seen.z;
+        }
+        if (obj == 5u) {
+            vec3 scr_;
+            vec3 E = planeSmooth(hit.xz, scr_);
+            live_ += T * onFloor(scr_);
+            if (!skip_room && ON(13u)) room += T * lit(g.own_floor.xyz, 0.6, 0.0, vec3(0, 1, 0), dir, hit, E, seen);
+        } else if (obj == 0u) {
+            on_glass = true;
+            glass_hit = hit;
+            glass_dir = dir;
+            room += T * shadeGlass(hit, dir, along, f, seen, bands);
+        } else {
+            cs.lamp = seen;
+            // What reaches the parts inside came through the case.
+            if (obj != 2u) {
+                vec3 inside = g.case_col.xyz * (1.0 - 0.5 * g.case2.y);
+                cs.E *= inside;
+                cs.scr *= inside;
+            }
+            if (ON(8u)) room += T * (obj == 2u ? shadeCabinet(hit, dir, cs, px) : shadePart(hit, dir, cs, px));
+        }
+    }
+
+    // The half pass ends here: its room light for the block. Seen through frosted plastic, the
+    // block is left to each pixel.
+    // The room pass ends here: its light, with where its surface is now and was last frame.
+    if (low_pass) {
+        vec3 cam_d = g.cam_pos.xyz;
+        float depth = 0.0;
+        vec2 now_px, was_px;
+        float fr = g.upscale[4].z, fp = g.upscale[3].w;
+        vec2 mid = vec2(w, h) * 0.5;
+        if (got_first) {
+            vec3 v = first_at - g.cam_pos.xyz, u = first_at - g.upscale[0].xyz;
+            float z = dot(v, g.cam_fwd.xyz), zp = dot(u, g.upscale[3].xyz);
+            depth = clamp(UPSCALE_NEAR / max(z, 1e-6), 0.0, 1.0);
+            now_px = mid + fr * vec2(dot(v, g.cam_right.xyz), -dot(v, g.cam_up.xyz)) / max(z, 1e-6);
+            was_px = mid + fp * vec2(dot(u, g.upscale[1].xyz), -dot(u, g.upscale[2].xyz)) / max(zp, 1e-6);
+        } else {
+            // Nothing met: a direction, which moves only with the camera's turning.
+            float z = dot(dir, g.cam_fwd.xyz), zp = dot(dir, g.upscale[3].xyz);
+            now_px = mid + fr * vec2(dot(dir, g.cam_right.xyz), -dot(dir, g.cam_up.xyz)) / max(z, 1e-6);
+            was_px = mid + fp * vec2(dot(dir, g.upscale[1].xyz), -dot(dir, g.upscale[2].xyz)) / max(zp, 1e-6);
+        }
+        imageStore(room_in, ip, vec4(room, 1.0));
+        imageStore(room_depth, ip, vec4(depth));
+        imageStore(room_motion, ip, vec4(was_px - now_px, 0.0, 0.0));
+        if (extra_rays > 0u) atomicAdd(rays[0], extra_rays);
+        return;
+    }
+    if (half_pass) {
+        if (g.reuse.z > 0.5) {
+            room_half[half_at].xyz = room;
+            if (frosted) room_half[half_at + 1u].w = 0.0;
+        }
+        return;
+    }
+    // Screen light belongs to pixels that see the glass, cut off exactly at the
+    // cabinet. Where last frame's edge passes through this pixel, a few rays
+    // measure how much of it sees the glass, so the edge is smooth at any zoom.
+    float cover = on_glass ? 1.0 : 0.0;
+    if (VIEWS > 0.5) {
+        cover = 1.0; // The X-ray view draws over the cabinet, so nothing is cut here.
+    } else {
+        uint mask0 = frame_size * 8u;
+        int me = ip.y * w + ip.x;
+        float was = cover;
+        int l = max(ip.x - 1, 0), r = min(ip.x + 1, w - 1), u = max(ip.y - 1, 0), d = min(ip.y + 1, h - 1);
+        if (((history[mask0 + uint(ip.y * w + l)] == 1.0) != on_glass || (history[mask0 + uint(ip.y * w + r)] == 1.0) != on_glass
+            || (history[mask0 + uint(u * w + ip.x)] == 1.0) != on_glass || (history[mask0 + uint(d * w + ip.x)] == 1.0) != on_glass) && ON(12u)) {
+            const vec2 EDGE[8] = vec2[8](vec2(-0.4375, -0.0625), vec2(-0.3125, 0.3125), vec2(-0.1875, -0.3125), vec2(-0.0625, 0.1875),
+                                         vec2(0.0625, -0.1875), vec2(0.1875, 0.4375), vec2(0.3125, -0.4375), vec2(0.4375, 0.0625));
+            cover = 0.0;
+            for (int k = 0; k < 8; k++) cover += seesGlass(vec2(ip) + 0.5 + EDGE[k]) ? 0.125 : 0.0;
+            extra_rays += 8u;
+            // Where the edge cuts through a pixel, too few stripes of the triad show
+            // for the colours to balance, and at low brightness that reads as coloured
+            // dashes. While a triad is only a few pixels wide, this pixel shows the
+            // mix of the stripes around it.
+            float triad = g.mask.x * f / max(along, 1e-3);
+            float resolved = clamp((triad - 5.0) / 5.0, 0.0, 1.0);
+            screen = eyeSum(idx, frame_size, slot, count);
+            summed = true;
+            if (resolved < 1.0) {
+                vec3 mixed = vec3(0.0);
+                int reach_ = clamp(int(triad * 0.6 + 0.5), 1, 4);
+                for (int y_ = -reach_; y_ <= reach_; y_++) {
+                    for (int x_ = -reach_; x_ <= reach_; x_++) {
+                        uint o = uint(clamp(ip.y + y_, 0, h - 1) * w + clamp(ip.x + x_, 0, w - 1)) * 3u;
+                        mixed += eyeW(0u) * vec3(float(film[o]), float(film[o + 1u]), float(film[o + 2u])) / FILM_FIX / omega;
+                        for (uint n = 1u; n < count; n++) {
+                            uint t_ = o + frame_size * ((slot + 8u - n) % 8u);
+                            mixed += eyeW(n) * vec3(history[t_], history[t_ + 1u], history[t_ + 2u]);
+                        }
+                    }
+                }
+                screen = mix(mixed / float((2 * reach_ + 1) * (2 * reach_ + 1)), screen, resolved);
+            }
+        }
+        history[mask0 + uint(me)] = was;
+    }
+    // Exact coverage (and the display's subpixels) take over from the film over the range
+    // `exactShare` gives, and the drawn moire goes with the film: the real beats show instead.
+    GlassView gv;
+    float exact = 0.0;
+    bool on_screen = on_glass && VIEWS < 0.5;
+    if (on_screen) {
+        gv = glassView(glass_hit, glass_dir, along, f);
+        // The ray was moved inside the pixel this frame to smooth the model's edges. What is
+        // drawn on the phosphor here is already smooth, and moved it would shimmer, so it is
+        // drawn at the pixel's middle.
+        gv.p -= (g.cam_right.xy * g.feat1.x - g.cam_up.xy * g.feat1.y) * gv.px;
+        exact = exactShare(gv.px);
+        // Where the lattice lies here, once for all that draws on the phosphor.
+        gv.cf = 0.0; gv.rf = 0.0;
+        bool gathers = exact > 0.0 || g.mask.x / max(gv.px, 1e-9) > 30.0
+                    || (g.matte.y > 0.0 && glowSpread(GLOW_WIDTH * g.mask.z / max(gv.px, 1e-9)) > 0.0);
+        if (gathers) latticeAt(gv.p, gv.cf, gv.rf);
+    }
+    if (!summed && cover > 0.0 && exact < 1.0) screen = ON(4u) ? eyeSum(idx, frame_size, slot, count) : direct;
+    if (on_screen && g.maps.z > 0.0 && exact < 1.0 && ON(5u)) screen *= moire(glass_hit, vec2(ip) + 0.5, along, f, w, h);
+    if (exact > 0.0 && ON(3u)) screen = mix(screen, exactCoverage(gv, ip.x), exact);
+    if (on_screen) screen += phosphorGather(gv);
+    // The X-ray view and the other drawn overlays aren't seen through the case.
+    bool drawn = VIEWS > 0.5;
+    bands += screen * (drawn ? vec3(1.0) : T) * cover;
+    if (facing_screen && cover < 1.0 && g.screen_edge.w > 0.0) bands += screenEdgeGlow(front_at) * (1.0 - cover);
+
+    if (use_half && g.feat1.z < 0.5) room = half_room;
+    // The room upscaled; the screen's light on it (live_) is worked out here, at full size.
+    if (upscaled && !frosted) room = imageLoad(room_out, ip).rgb;
+    // Edge smoothing: the plane and the set never change, so their frames can simply average.
+    if (g.feat1.z > 0.5 && !frosted && !upscaled && ON(17u)) {
+        uint plane = frame_size * 8u + uint(w * h);
+        vec3 was_room = vec3(history[plane + idx], history[plane + idx + 1u], history[plane + idx + 2u]);
+        if (skip_room && !use_half) {
+            room = was_room;
+        } else {
+            if (use_half) room = half_room;
+            if (g.feat0.z < 1.0) room = mix(was_room, room, g.feat0.z);
+            for (uint k = 0u; k < 3u; k++) history[plane + idx + k] = room[k];
+        }
+    }
+
+    if (extra_rays > 0u) atomicAdd(rays[0], extra_rays);
+    // Frame generation leaves the screen as it was drawn rather than making it up between frames.
+    if (g.upscale[4].w > 0.5) imageStore(screen_cover, ip, vec4(on_glass || VIEWS > 0.5 ? cover : 0.0));
+    vec3 light = (g.to_srgb * vec4(bands, 0.0)).xyz / 80.0; // scRGB: 1.0 is 80 cd/m2
+    // The screen's light (bands, live_) is what the frames the eye's window sums drew, as long
+    // as they drew: a late frame's holds two fields of it. The room's own light is a power. The
+    // second view's picture goes to the tube camera, which divides it by the fields the window's
+    // frames drew (room.x there; 1 here): its room is made the same kind of quantity (× room.x),
+    // or a frame that drew little would light the room many times over: the flash (v0.8.114).
+    // (The screen's part is not divided here: the renderer's light of a frame lags its drawing,
+    // the stored phosphor light coming out in the next frame, so a short frame after a long one
+    // holds more than its share; the tube integrates it over the frame's slice, where that
+    // evens out.)
+    vec3 out_c = (light + live_ + room * g.room.x) * g.room.z;
+    // Close up the camera meters what it sees, as a macro photographer would, because a
+    // lit patch can be much brighter than the screen's average.
+    if (g.reuse.w > 0.5) atomicAdd(rays[8], uint(min(max(max(out_c.x, out_c.y), out_c.z), 16.0) * 32.0));
+    out_c *= g.feat2.z;
+    // A camera inside the glass can divide by nothing. One bad pixel must not spread
+    // through the glare.
+    if (any(isnan(out_c)) || any(isinf(out_c))) out_c = vec3(0.0);
+    bloom[idx] = out_c.x; bloom[idx + 1u] = out_c.y; bloom[idx + 2u] = out_c.z;
+    // Only what lies behind the frost goes to be blurred.
+    if (g.case2.z > 0.5 && ON(21u)) {
+        vec4 behind = vec4(0.0), keep = vec4(0.0, 0.0, 0.0, -1.0), keep_front = vec4(0.0);
+        if (frosted) {
+            vec3 kept = (front_room * g.room.x + front_live) * g.room.z * g.feat2.z;
+            // A drawn overlay takes no part in the frost: it isn't averaged or blurred, nor
+            // does the bright wall wash it out. It covers the wall as far as it is bright.
+            vec3 overlay = drawn ? (g.to_srgb * vec4(screen * cover, 0.0)).xyz / 80.0 * g.room.z * g.feat2.z : vec3(0.0);
+            if (any(isnan(overlay)) || any(isinf(overlay))) overlay = vec3(0.0);
+            overlay = max(overlay, vec3(0.0));
+            float covered = clamp(max(overlay.r, max(overlay.g, overlay.b)), 0.0, 1.0);
+            // Averaged only while the camera rests. Moving, each frame stands on its own.
+            vec3 now = max(out_c - kept - overlay, vec3(0.0));
+            if (any(isnan(now)) || any(isinf(now))) now = vec3(0.0);
+            // A highlight behind frost is a soft glow, not a few blinding samples.
+            now *= min(1.0, 1.3 / max(max(now.r, max(now.g, now.b)), 1e-4));
+            vec3 settled = reused ? past : has_past ? mix(past, now, g.prev_fwd.w) : now;
+            // The surface's own grain would shimmer as pixels slide over it, so it settles too.
+            if (any(isnan(kept)) || any(isinf(kept))) kept = vec3(0.0);
+            vec3 front_settled = has_past ? mix(past_front, kept, 0.5) : kept;
+            out_c = (front_settled + settled) * (1.0 - covered) + overlay;
+            keep_front = vec4(front_settled, covered);
+            behind = vec4(settled / (1.0 + max(settled.r, max(settled.g, settled.b))), 1.0);
+            keep = vec4(settled, wall_dist);
+            if (!reused) {
+                // The ray did the real spreading, so a small read only settles what noise is left.
+                float first = 0.75 * bend_s * (path_end - bend_t);
+                frost_r[me_] = max(sqrt(first * first + late2) * f / max(path_end, 1e-3), 2.4);
+            }
+            rays[9] = 1u;
+            bloom[idx] = out_c.x; bloom[idx + 1u] = out_c.y; bloom[idx + 2u] = out_c.z;
+        }
+        frost[me_] = behind;
+        frost_hist[g.frost_slot.x + me_ * 2u] = keep;
+        if (frosted) frost_hist[g.frost_slot.x + me_ * 2u + 1u] = keep_front;
+    } else if (frosted) {
+        rays[9] = 1u;
+    }
+}

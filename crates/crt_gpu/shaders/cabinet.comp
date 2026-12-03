@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// How the set's own box shapes the sound of its speaker, by solving the wave once. One short pulse
+// leaves the speaker on a rigid block on a fine grid in open air, and what passes through a sphere
+// around it gives the pattern for the bands where the cabinet's size matters. The rays then use that
+// pattern. It runs once. An edge of the grid soaks up what reaches it, as open air would.
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 8) in;
+layout(push_constant) uniform Push { ivec4 lo; ivec4 hi; } pc;
+
+// Match renderer.rs and crt_audio::speaker.
+const ivec3 N = ivec3(140, 120, 140);
+const float DX = 0.025, DT = 40e-6, SPEEDS = 343.0, RADIUS = 0.9;
+const int ROWS = 9, ROUND = 18, SOAK = 15;
+
+bool solid(ivec3 c) { return all(greaterThanEqual(c, pc.lo.xyz)) && all(lessThan(c, pc.hi.xyz)); }
+int cell(ivec3 c) { return c.x + N.x * (c.y + N.y * c.z); }
+
+void main() {
+    int step_ = pc.lo.w;
+    uint cells = uint(N.x * N.y * N.z), now = uint(step_ & 1) * cells, old = cells - now;
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    ivec3 s = ivec3(pc.hi.w % N.x, (pc.hi.w / N.x) % N.y, pc.hi.w / (N.x * N.y));
+    // One worker hears the whole sphere.
+    if (c == ivec3(0)) {
+        for (int row = 0; row < ROWS; row++) {
+            float polar = (float(row) + 0.5) / float(ROWS) * PI;
+            for (int k = 0; k < ROUND; k++) {
+                float round_ = (float(k) + 0.5) / float(ROUND) * 2.0 * PI;
+                vec3 d = vec3(sin(polar) * cos(round_), sin(polar) * sin(round_), cos(polar));
+                ivec3 p = clamp(s + ivec3(round(d * RADIUS / DX)), ivec3(0), N - 1);
+                cab_out[step_ * ROWS * ROUND + row * ROUND + k] = cab_field[now + uint(cell(p))];
+            }
+        }
+    }
+    if (any(greaterThanEqual(c, N)) || solid(c)) return;
+    int at = cell(c);
+    float p = cab_field[now + uint(at)], sum = 0.0;
+    for (int axis = 0; axis < 3; axis++) {
+        for (int way = -1; way <= 1; way += 2) {
+            ivec3 m = c;
+            m[axis] += way;
+            if (m[axis] < 0 || m[axis] >= N[axis] || solid(m)) continue;
+            sum += cab_field[now + uint(cell(m))] - p;
+        }
+    }
+    ivec3 edge = min(c, N - 1 - c);
+    float near_ = max(float(SOAK - min(min(edge.x, edge.y), edge.z)) / float(SOAK), 0.0), loss = 0.25 * near_ * near_;
+    float lambda = SPEEDS * DT / DX;
+    float next = (2.0 * p - (1.0 - loss) * cab_field[old + uint(at)] + lambda * lambda * sum) / (1.0 + loss);
+    if (c == s) {
+        float t = (float(step_) * DT - 0.001) / 0.00012;
+        next += exp(-t * t) * (SPEEDS * DT) * (SPEEDS * DT) / (DX * DX * DX) * 4.0 * PI;
+    }
+    cab_field[old + uint(at)] = next;
+}

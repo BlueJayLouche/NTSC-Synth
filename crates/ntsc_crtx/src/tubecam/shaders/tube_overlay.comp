@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The debug view (DECISIONS 300): lines drawn into the CRTX picture, at
+// true size where they are in the room: the tube's parts and the electrons'
+// paths as the model has them (tube coordinates, placed behind the virtual
+// camera's lens: the target at the lens's image distance), the camera's own
+// lines (world coordinates), and the rays the optics recorded this frame
+// (pass 1). On top of the picture (no depth).
+#include "tube_common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Push {
+    uint pass_;
+    uint count;
+} pc;
+
+vec3 world(vec3 q, bool w) {
+    if (w) return q;
+    return tube_pos.xyz - tube_fwd.xyz * (tube_pos.w + q.z) + tube_right.xyz * q.x + tube_up.xyz * q.y;
+}
+
+// To the CRTX view's camera: (right, up, forward).
+vec3 to_cam(vec3 wp) {
+    vec3 d = wp - view_pos.xyz;
+    return vec3(dot(d, view_right.xyz), dot(d, view_up.xyz), dot(d, view_fwd.xyz));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec3 a, b, col;
+    bool wa = false;
+    if (pc.pass_ == 0u) {
+        if (i >= pc.count) return;
+        vec4 s0 = segs[3u * i], s1 = segs[3u * i + 1u], s2 = segs[3u * i + 2u];
+        a = s0.xyz;
+        b = s1.xyz;
+        wa = s0.w > 0.5;
+        col = s2.rgb;
+    } else {
+        uint r = i / (REC_VERTS - 1u), v = i % (REC_VERTS - 1u);
+        if (r >= REC_RAYS) return;
+        vec4 va = rec[r * REC_VERTS + v], vb = rec[r * REC_VERTS + v + 1u];
+        if (va.w < 0.0 || vb.w < 0.0) return;
+        a = va.xyz;
+        b = vb.xyz;
+        // the light the ray carries along this leg (its share of the start's)
+        float lw = clamp(vb.w, 0.0, 1.0);
+        col = vec3(2.4, 2.0, 0.7) * (0.25 + 0.75 * sqrt(lw));
+    }
+    vec3 ca = to_cam(world(a, wa)), cb = to_cam(world(b, wa));
+    // in front of the camera only
+    const float near_ = 0.002;
+    if (ca.z < near_ && cb.z < near_) return;
+    if (ca.z < near_) ca = mix(ca, cb, (near_ - ca.z) / (cb.z - ca.z));
+    if (cb.z < near_) cb = mix(cb, ca, (near_ - cb.z) / (ca.z - cb.z));
+    float f = view_pos.w;
+    vec2 half_ = vec2(view_right.w, view_up.w) * 0.5;
+    vec2 pa = half_ + f * vec2(ca.x, -ca.y) / ca.z;
+    vec2 pb = half_ + f * vec2(cb.x, -cb.y) / cb.z;
+    vec2 d = pb - pa;
+    float n = clamp(ceil(max(abs(d.x), abs(d.y))), 1.0, 4096.0);
+    ivec2 size = ivec2(view_right.w, view_up.w);
+    for (float s = 0.0; s <= n; s += 1.0) {
+        ivec2 px = ivec2(floor(pa + d * (s / n)));
+        if (px.x >= 0 && px.y >= 0 && px.x < size.x && px.y < size.y) imageStore(out_img, px, vec4(col, 1.0));
+    }
+}

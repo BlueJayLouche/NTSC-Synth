@@ -1,0 +1,20 @@
+[package]
+name = "ntsc_crtx"
+version = "0.1.0"
+edition = "2021"
+description = "NTSC Synth's CRTX host: drives the CRT Simulator's tube (crt_core, crt_gpu) from the main receiver"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+ntsc_signal = { path = "../ntsc_signal" }
+crt_core = { path = "../crt_core" }
+crt_gpu = { path = "../crt_gpu" }
+crt_audio = { path = "../crt_audio" }
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+glam = { workspace = true }
+rayon = { workspace = true }
+bytemuck = { workspace = true }
+
+[dev-dependencies]
+ntsc_base = { path = "../ntsc_base" }

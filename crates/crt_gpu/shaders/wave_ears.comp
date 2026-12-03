@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The wave solver heard through the head. wave.comp leaves the sound on a sphere around the head
+// as spherical harmonics, a step at a time, and this puts them through filters to the two ears,
+// over what the solver's plain ears heard. See crt_audio::solver_ears.
+#include "common.glsl"
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+const uint TAPS = 256u, RING = 2048u;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.mode * 2u) return;
+    uint turn = i / 2u, ear = i & 1u, now = uint(g.wave[11].w) + turn + RING;
+    uint f0 = ear * TAPS, f1 = (2u + ear) * TAPS, f2 = (4u + ear) * TAPS, f3 = (6u + ear) * TAPS;
+    float sum = 0.0;
+    for (uint t = 0u; t < TAPS; t++) {
+        vec4 c = wave_chan[(now - t) % RING];
+        sum += wave_filter[f0 + t] * c.x + wave_filter[f1 + t] * c.y + wave_filter[f2 + t] * c.z + wave_filter[f3 + t] * c.w;
+    }
+    wave_out[turn][ear] = sum;
+}

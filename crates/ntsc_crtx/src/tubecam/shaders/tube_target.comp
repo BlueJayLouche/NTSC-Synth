@@ -1,0 +1,348 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The target read by the beam (DECISIONS 300; target.rs is the CPU
+// reference). One invocation per element (a small capacitor) of the three
+// tubes' layers at once (v0.8.125, DECISIONS 339): over the frame's slice of
+// the camera's time each layer's surface rises
+// with the light (photoconduction, dark current, the traps taking and
+// giving back) and falls as the beam passes: each line of each field whose
+// spot reaches the element, at the moment the spot's centre (the landing
+// tables, blended between their nodes: where the traced electrons land,
+// the spot's shape, how many can land at a potential) is over it. The
+// charge landed is the signal current of the sample the beam is at.
+#include "tube_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// (v0.8.125) The photocurrent and the dark current from the surface's
+// potential: `pe` is the light's part, e^γ (the ohmic layer's), the same for
+// the whole frame (found once a frame and tube, not at every step), and `l`
+// the log10 of the potential across the layer, which both currents use
+// (found once a step). Values as before, fewer transcendentals.
+float photo_j(float e, float pe, float across, float l) {
+    if (photo.x < 0.5) return photo.y * max(e + misc.y, 0.0) * pow(across / photo.w, photo.z);
+    float k = exp2((photo_k.x + photo_k.y * l + photo_k.z * l * l) * 3.3219281);
+    return k * pe * min(across / 0.05, 1.0);
+}
+
+// The light's part of the ohmic photocurrent for light `e` (lux): e^γ.
+float photo_e(float e) {
+    return pow(max(e + misc.y, 0.0), photo.y);
+}
+
+float dark_j(float across, float l) {
+    if (photo.x < 0.5) return dark.x * clamp(across / misc.x, 0.0, 1.5);
+    float l0 = dark.w;
+    return dark.x * exp2((dark.y * (l - l0) + dark.z * (l * l - l0 * l0)) * 3.3219281);
+}
+
+vec4 rates(vec4 st, float e, float pe) {
+    float c = photo_k.w;
+    float across = max(photo.w - st.x, 0.0);
+    float l = photo.x < 0.5 ? 0.0 : log(max(across, 0.05)) * 0.4342945;
+    float g = photo_j(e, pe, across, l);
+    float dv = dark_j(across, l) / c;
+    vec4 o = vec4(0.0);
+    float taken = 0.0;
+    for (int k = 0; k < 3; k++) {
+        float n = st[k + 1];
+        float into = traps[k].x * g * max(1.0 - n / traps[k].y, 0.0);
+        taken += into;
+        o[k + 1] = into / c - n / traps[k].z;
+        dv += n / traps[k].z;
+    }
+    dv += (g - taken) / c;
+    if (st.x >= photo.w && dv > 0.0) dv = 0.0;
+    o.x = dv;
+    return o;
+}
+
+// Light and dark for dt (midpoint steps of at most 2 ms, as target.rs).
+void expose(inout vec4 st, float e, float pe, float dt) {
+    if (dt <= 0.0) return;
+    int n = max(int(ceil(dt / 2e-3)), 1);
+    float h = dt / float(n);
+    for (int i = 0; i < n; i++) {
+        vec4 a = rates(st, e, pe);
+        vec4 b = rates(st + 0.5 * h * a, e, pe);
+        st += h * b;
+        st.x = min(st.x, photo.w);
+    }
+}
+
+struct Spot {
+    uint n[4];
+    float w[4];
+    vec2 c;
+    float half_;
+};
+
+// The spot for raster (u, v): the four nearest nodes and their weights, its
+// centre and box.
+Spot spot_at(float u, float v) {
+    Spot s;
+    float e = beam.y;
+    float gi = clamp((u + e) / (2.0 * e) * float(NU - 1u), 0.0, float(NU - 1u) - 1e-3);
+    float gj = clamp((v + e) / (2.0 * e) * float(NV - 1u), 0.0, float(NV - 1u) - 1e-3);
+    uint i0 = uint(gi), j0 = uint(gj);
+    float fi = gi - float(i0), fj = gj - float(j0);
+    s.n[0] = j0 * NU + i0;
+    s.n[1] = s.n[0] + 1u;
+    s.n[2] = s.n[0] + NU;
+    s.n[3] = s.n[2] + 1u;
+    s.w[0] = (1.0 - fi) * (1.0 - fj);
+    s.w[1] = fi * (1.0 - fj);
+    s.w[2] = (1.0 - fi) * fj;
+    s.w[3] = fi * fj;
+    s.c = vec2(0.0);
+    s.half_ = 0.0;
+    for (int q = 0; q < 4; q++) {
+        uint b = s.n[q] * NODE_FLOATS;
+        s.c += s.w[q] * vec2(nodes[b], nodes[b + 1u]);
+        s.half_ += s.w[q] * nodes[b + 2u];
+    }
+    return s;
+}
+
+// The spot's density (per m²) at d from its centre.
+float density(Spot s, vec2 d) {
+    float sum = 0.0;
+    for (int q = 0; q < 4; q++) {
+        uint b = s.n[q] * NODE_FLOATS;
+        float h = nodes[b + 2u];
+        float bin = 2.0 * h / float(PROFILE);
+        vec2 f = (d + h) / bin - 0.5;
+        if (f.x < 0.0 || f.y < 0.0 || f.x > float(PROFILE - 1u) || f.y > float(PROFILE - 1u)) continue;
+        uvec2 i = min(uvec2(f), uvec2(PROFILE - 2u));
+        vec2 a = f - vec2(i);
+        uint p = b + 4u + i.y * PROFILE + i.x;
+        float top = mix(nodes[p], nodes[p + 1u], a.x);
+        float bot = mix(nodes[p + PROFILE], nodes[p + PROFILE + 1u], a.x);
+        sum += s.w[q] * mix(top, bot, a.y);
+    }
+    return sum;
+}
+
+// The light on the element (lux) for the three tubes: the lens's picture
+// through the faceplate (the share each layer takes at once, the flare the
+// optics found here), in the datasheets' terms (their sensitivity is for a
+// whole lit target: its light in all, A, is 1). (v0.8.125: the three at once,
+// the lens picture read once.)
+vec3 light3(vec2 p, float u, float v) {
+    vec3 val = min(lens_at(u, v), vec3(64.0));
+    vec3 e;
+    for (uint k = 0u; k < 3u; k++) {
+        vec4 g = glob[k];
+        float fl = 0.0;
+        if (geo2.w > 0.0) {
+            vec2 c = clamp((p + 0.5 * scan.xy) / cells.zw - 0.5, vec2(0.0), cells.xy - 1.001);
+            uvec2 i = uvec2(c);
+            uvec2 j = min(i + 1u, uvec2(cells.xy) - 1u);
+            vec2 a = c - vec2(i);
+            uint base = k * uint(cells.x * cells.y), w = uint(cells.x);
+            float f00 = float(flare[base + i.y * w + i.x]), f10 = float(flare[base + i.y * w + j.x]);
+            float f01 = float(flare[base + j.y * w + i.x]), f11 = float(flare[base + j.y * w + j.x]);
+            fl = mix(mix(f00, f10, a.x), mix(f01, f11, a.x), a.y) / (FLARE_ONE * geo2.w);
+        }
+        e[k] = band[k].w * lens.z * (val[k] * g.x + fl) / max(g.y, 1e-6);
+    }
+    return e;
+}
+
+// The share of the spot's electrons that can land on a surface at v. (v0.8.125)
+// The table step last read is kept: the four calls of a beam sub-step (two
+// midpoint half-steps) read the same spot's nodes at nearly the same
+// potential, mostly the same step — the same entries and arithmetic as each
+// call reading its own, a quarter of the reads. `ci` < 0: nothing kept (a new
+// spot).
+float accept_kept(Spot s, float v, inout int ci, inout vec4 ca, inout vec4 cb) {
+    float f = (v - beam.z) / (beam.w - beam.z) * float(ACCEPT - 1u);
+    if (f >= float(ACCEPT - 1u)) return 1.0;
+    int i = f <= 0.0 ? 0 : int(uint(f));
+    if (i != ci) {
+        for (int q = 0; q < 4; q++) {
+            uint b = s.n[q] * NODE_FLOATS + 4u + PROFILE * PROFILE + uint(i);
+            ca[q] = nodes[b];
+            cb[q] = nodes[b + 1u];
+        }
+        ci = i;
+    }
+    float sum = 0.0;
+    for (int q = 0; q < 4; q++) {
+        if (f <= 0.0) {
+            sum += s.w[q] * ca[q] * exp(4.0 * f);
+        } else {
+            sum += s.w[q] * mix(ca[q], cb[q], f - float(i));
+        }
+    }
+    return sum;
+}
+
+// The charge a workgroup's elements land, summed in shared memory per
+// (tube, field, line, sample) about its block before one global add each:
+// the beam's lines read every element several times a frame, and adding each
+// read to the signal in memory directly made the GPU's atomics the frame's
+// cost (v0.8.111). Lines and samples outside the window (a far landing
+// error) go to the signal directly.
+#define WL 12
+#define WS 32
+shared uint acc[3 * 3 * WL * WS];
+shared int l_base[3];
+shared int s_base;
+
+void deposit(uint k, uint fi, uint slot, uint L, uint S, int l, int x, uint n) {
+    int li = l - l_base[fi], si = x - s_base;
+    if (li >= 0 && li < WL && si >= 0 && si < WS) atomicAdd(acc[((k * 3u + fi) * WL + uint(li)) * WS + uint(si)], n);
+    else atomicAdd(signal[((slot * 3u + k) * L + uint(l)) * S + uint(x)], n);
+}
+
+// One tube's part of a beam sub-step: the spot `sj` (current density `jb`
+// at the element) lands charge for `h`, by two midpoint half-steps of the
+// surface; the charge goes to the samples the element spans (with its own
+// noise). As the one-tube-an-invocation pass did it, per tube.
+void land(uint k, inout vec4 st, inout uint rng, Spot sj, float jb, float h, float c_area, float sa, float sb, float sw, uint fi, uint slot, uint L, uint S, int l) {
+    int ci = -1;
+    vec4 ca = vec4(0.0), cb = vec4(0.0);
+    float v0 = st.x;
+    float hh = 0.5 * h;
+    for (int m = 0; m < 2; m++) {
+        float mid = st.x - 0.5 * hh * jb * accept_kept(sj, st.x, ci, ca, cb) / c_area;
+        st.x -= hh * jb * accept_kept(sj, mid, ci, ca, cb) / c_area;
+    }
+    float q = (v0 - st.x) * c_area * grid.w;
+    for (float x = floor(sa); x < sb; x += 1.0) {
+        float part = (min(sb, x + 1.0) - max(sa, x)) / sw;
+        if (x < 0.0 || x >= float(S) || part <= 0.0) continue;
+        uint n = uint(max(q * part * misc.w, 0.0) + rnd(rng));
+        if (n > 0u) deposit(k, fi, slot, L, S, l, int(x), n);
+    }
+}
+
+// (v0.8.125) One invocation an element for the three tubes (R, G, B): one
+// scan reads the three layers, so the beam's crossings, its spot and its
+// density there (the landing tables' reads: the pass's cost) are found once
+// and used for each layer; per tube its light, surface, acceptance, charge
+// and noise, as before. (Until v0.8.124 one invocation an element and tube:
+// the same spot read three times.)
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint nx = uint(grid.x), ny = uint(grid.y);
+    float R = tline.w, Tl = tline.x, Ta = tline.y, hf = tline.z;
+    uint L = uint(tline2.z), S = uint(tline2.w);
+    // the block's window: its lines in each field, its samples
+    for (uint i = lane; i < 9u * WL * WS; i += 64u) acc[i] = 0u;
+    if (lane == 0u) {
+        uvec2 b0 = gl_WorkGroupID.xy * 8u + uvec2(grid0.zw);
+        float x_hi = grid0.x + float(b0.x + 7u) * grid.z;
+        float y_lo = grid0.y + float(b0.y) * grid.z;
+        s_base = int(floor((-x_hi / scan.x + 0.5) * float(S))) - 12;
+        float rr_lo = (y_lo / scan.y + 0.5) * R - 0.5;
+        for (int fi = 0; fi < 3; fi++) {
+            int f = int(fld[fi].y + 0.5);
+            l_base[fi] = int(floor((rr_lo - rowpar[f]) * 0.5)) - 3;
+        }
+    }
+    barrier();
+    uvec2 gi = gl_GlobalInvocationID.xy + uvec2(grid0.zw);
+    if (gi.x < nx && gi.y < ny) {
+        uint e0 = gi.y * nx + gi.x, plane = nx * ny;
+        uint e1 = e0 + plane, e2 = e1 + plane;
+        // (stored from the beam's landing floor: a fresh, zeroed target is
+        // read down, not bright)
+        vec4 st0 = state[e0], st1 = state[e1], st2 = state[e2];
+        st0.x += extra.y;
+        st1.x += extra.y;
+        st2.x += extra.y;
+        vec2 p = vec2(grid0.x + float(gi.x) * grid.z, grid0.y + float(gi.y) * grid.z);
+        float u = -p.x / scan.x, v = p.y / scan.y;
+        vec3 E = light3(p, u, v);
+        float pe0 = photo_e(E.x), pe1 = photo_e(E.y), pe2 = photo_e(E.z);
+        float t = 0.0, t1 = rowpar.z;
+        float rr = (v + 0.5) * R - 0.5;
+        float c_area = photo_k.w;
+        float speed = scan.x / Ta;
+        uint rng0 = hash(e0 * 2654435761u ^ ids.x * 40503u);
+        uint rng1 = hash(e1 * 2654435761u ^ ids.x * 40503u);
+        uint rng2 = hash(e2 * 2654435761u ^ ids.x * 40503u);
+        for (int fi = 0; fi < 3; fi++) {
+            if (fld[fi].w < 0.5) continue;
+            float fs = fld[fi].x;
+            int f = int(fld[fi].y + 0.5);
+            uint slot = uint(fld[fi].z + 0.5);
+            float par = rowpar[f];
+            float loff = tline2[f];
+            float lc = (rr - par) * 0.5;
+            int la = max(int(floor(lc)) - 3, 0), lb = min(int(ceil(lc)) + 3, int(L) - 1);
+            for (int l = la; l <= lb; l++) {
+                float row = 2.0 * float(l) + par;
+                float tls = fs + loff + float(l) * Tl;
+                // when the beam is aimed at the element's column
+                float te = tls + hf + (u + 0.5) * Ta;
+                if (te < 0.0 || te >= t1) continue;
+                // (past the field's end the beam is blanked: the next field's
+                // vertical interval — the 525 raster's last half line)
+                if (te >= fs + rowpar.w) continue;
+                float tmid = tls + hf + 0.5 * Ta;
+                // (the vertical scan runs on through the line: two rows a line)
+                float vb = -0.5 + (row + 0.5) / R + (te - tmid) * 2.0 / (R * Tl);
+                Spot sp = spot_at(u, vb);
+                if (abs(p.y - sp.c.y) >= sp.half_) continue;
+                // the spot's centre crosses the element (it moves along −x)
+                float tc = te + (sp.c.x - p.x) / speed;
+                float span = 2.0 * sp.half_ / speed;
+                float ta = tc - 0.5 * span;
+                if (ta > t) {
+                    expose(st0, E.x, pe0, ta - t);
+                    expose(st1, E.y, pe1, ta - t);
+                    expose(st2, E.z, pe2, ta - t);
+                    t = ta;
+                }
+                const int NS = 8;
+                float h = span / float(NS);
+                for (int j = 0; j < NS; j++) {
+                    float tj = ta + (float(j) + 0.5) * h;
+                    float uj = u + (tj - te) / Ta;
+                    // (blanked outside the active line)
+                    if (uj < -0.5 || uj >= 0.5) continue;
+                    Spot sj = spot_at(uj, vb + (tj - te) * 2.0 / (R * Tl));
+                    float dens = density(sj, p - sj.c);
+                    if (dens <= 0.0) continue;
+                    float jb = beam.x * dens;
+                    // the charge over the time the beam takes to cross the
+                    // element's width (the element is a strip of target that
+                    // wide), split over the samples it spans: elements and
+                    // samples do not beat
+                    float sw = grid.z / scan.x * float(S);
+                    float sa = (uj + 0.5) * float(S) - 0.5 * sw, sb = sa + sw;
+                    land(0u, st0, rng0, sj, jb, h, c_area, sa, sb, sw, uint(fi), slot, L, S, l);
+                    land(1u, st1, rng1, sj, jb, h, c_area, sa, sb, sw, uint(fi), slot, L, S, l);
+                    land(2u, st2, rng2, sj, jb, h, c_area, sa, sb, sw, uint(fi), slot, L, S, l);
+                }
+                t = max(t, ta + span);
+            }
+        }
+        if (t1 > t) {
+            expose(st0, E.x, pe0, t1 - t);
+            expose(st1, E.y, pe1, t1 - t);
+            expose(st2, E.z, pe2, t1 - t);
+        }
+        st0.x -= extra.y;
+        st1.x -= extra.y;
+        st2.x -= extra.y;
+        state[e0] = st0;
+        state[e1] = st1;
+        state[e2] = st2;
+    }
+    barrier();
+    // the block's sums to the signal: one add each
+    for (uint i = lane; i < 9u * WL * WS; i += 64u) {
+        uint n = acc[i];
+        if (n == 0u) continue;
+        uint k = i / (3u * WL * WS);
+        uint fi = (i / (WL * WS)) % 3u;
+        int l = l_base[fi] + int((i / WS) % WL), x = s_base + int(i % WS);
+        if (l < 0 || l >= int(L) || x < 0 || x >= int(S)) continue;
+        uint slot = uint(fld[fi].z + 0.5);
+        atomicAdd(signal[((slot * 3u + k) * L + uint(l)) * S + uint(x)], n);
+    }
+}

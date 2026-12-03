@@ -1,0 +1,86 @@
+[package]
+name = "ntsc_synth"
+version = "0.8.165"
+edition = "2021"
+description = "Real-time NTSC/PAL composite waveform simulator (foundation of a video synthesizer)"
+license = "Unlicense"
+publish = false
+# (v0.8.148) Windows: the program's icon built into the .exe (kept under src/, which the backups keep)
+build = "src/build.rs"
+
+[lib]
+name = "ntsc_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ntsc_synth"
+path = "src/main.rs"
+
+[[bin]]
+name = "simtest"
+path = "src/bin/simtest.rs"
+
+[dependencies]
+ntsc_base = { path = "crates/ntsc_base" }
+ntsc_signal = { path = "crates/ntsc_signal" }
+ntsc_stages = { path = "crates/ntsc_stages" }
+ntsc_crtx = { path = "crates/ntsc_crtx" }
+rayon = "1.11"
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
+rfd = "0.17"
+rustfft = "6"
+cpal = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fontdue = "0.9"
+fontdb = "0.23"
+epaint_default_fonts = "0.37"
+mimalloc = { version = "0.1", default-features = false }
+# (v0.8.148) the logo's lettering drawn from its vector file (paths only: no text, no images)
+resvg = { version = "0.50", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Media", "Win32_System_SystemInformation", "Win32_Foundation", "Win32_System_WindowsProgramming", "Win32_System_Performance", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "x11", "clipboard"] }
+
+# Cargo workspace (DECISIONS 294): the root package keeps the app / patch
+# engine (lib `ntsc_core` + the two bins); the lower layers are separate crates
+# under crates/ so an edit only recompiles its own crate and the ones above
+# it. Profiles live here (workspace root) and apply to every member: release
+# stays fat LTO + 1 CGU, so cross-crate inlining in release is as before.
+[workspace]
+members = [".", "crates/ntsc_base", "crates/ntsc_signal", "crates/ntsc_stages", "crates/ntsc_crtx", "crates/crt_core", "crates/crt_gpu", "crates/crt_audio"]
+resolver = "2"
+
+# (the CRT Simulator's crates, imported unmodified from its own workspace, take
+# their version, edition, glam and bytemuck from here: v0.8.104, DECISIONS 295)
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+rayon = "1.11"
+rustfft = "6"
+glam = { version = "0.30", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+[profile.fastdev]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.prof]
+inherits = "fastdev"
+debug = 1
+strip = false

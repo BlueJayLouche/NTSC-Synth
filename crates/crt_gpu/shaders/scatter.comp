@@ -1,0 +1,200 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Electrons that bounce. About one in six that reach the aluminium bounce back towards
+// the mask. Most of the beam strikes the mask, and a good share of that bounces back
+// towards the funnel. Everything inside the tube is at the anode's voltage, so they
+// fly straight. Some strike the mask or funnel again and some come back through the
+// slots to land on the phosphor far from where they were aimed, as a faint haze that
+// lifts the dark parts of a picture near bright ones.
+//
+// Mode 0 follows electrons by rays, from each screen cell, and records where they land.
+// Only the geometry decides that, so it is measured once. Mode 1 reads what lands
+// where this frame. Mode 2 multiplies, with no rays. Mode 3 draws live paths. Mode 4
+// enlarges the result, so the haze has no steps as the picture moves.
+#include "common.glsl"
+layout(local_size_x = 16) in;
+layout(push_constant) uniform Push { uint mode; } pc;
+
+// Bounced share of the electrons' energy, from typical published backscatter
+// figures: aluminium, iron and the funnel's graphite.
+const float BOUNCE_AL = 0.10, BOUNCE_FE = 0.19, BOUNCE_C = 0.04;
+const uint PATHS = 384u;  // Per cell per pass, from the screen and from the mask each.
+
+float rand01(inout uint s) { s = pcg(s); return float(s) / 4294967296.0; }
+
+vec3 scatterDir(vec3 n, inout uint seed) {
+    float a = rand01(seed) * 2.0 * PI, r2 = rand01(seed), r = sqrt(r2);
+    vec3 u = normalize(cross(abs(n.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0), n)), v = cross(n, u);
+    return u * (r * cos(a)) + v * (r * sin(a)) + n * sqrt(max(1.0 - r2, 0.0));
+}
+
+uint cellAt(vec2 p) {
+    uvec2 c = uvec2(clamp((p / g.maps.xy * 0.5 + 0.5) * vec2(HAZE_W, HAZE_H), vec2(0.0), vec2(HAZE_W - 1u, HAZE_H - 1u)));
+    return c.y * HAZE_W + c.x;
+}
+
+// Weights of a cubic B-spline, which has no corners where cells meet.
+vec4 spline(float t) {
+    float u = 1.0 - t;
+    return vec4(u * u * u, 3.0 * t * t * t - 6.0 * t * t + 4.0, -3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0, t * t * t) / 6.0;
+}
+
+// Follows one electron. `gap` is true between the mask and the screen. Landings add to
+// the record of `src`, and `draw` shows the path instead.
+void follow(vec3 p, vec3 n, bool gap, float weight, uint src, inout uint seed, bool draw, vec3 ink, inout uint sent) {
+    for (int bounce = 0; bounce < 6 && weight > 2e-4; bounce++) {
+        vec3 d = scatterDir(n, seed);
+        vec3 q; // Where this leg ends.
+        if (gap) {
+            if (d.z > 0.0) {
+                // Across the gap to the phosphor.
+                float t = (zIn(p.xy) - p.z) / d.z;
+                q = p + d * t;
+                t = (zIn(q.xy) - p.z) / d.z;
+                q = p + d * t;
+                if (any(greaterThan(abs(q.xy), g.maps.xy))) return;
+                if (draw) drawLine(p, q, ink, 48);
+                else if (src != 0xffffffffu) atomicAdd(scatter_t[cellAt(q.xy) * SCATTER_CELLS + src], uint(weight * SCATTER_FIX));
+                p = q;
+                n = vec3(0.0, 0.0, -1.0);
+                weight *= BOUNCE_AL;
+            } else {
+                // Back to the mask: through a slot, or off the steel.
+                float t = (zMask(p.xy) - p.z) / d.z;
+                q = p + d * t;
+                t = (zMask(q.xy) - p.z) / d.z;
+                q = p + d * t;
+                if (any(greaterThan(abs(q.xy), g.maps.xy))) return;
+                if (draw) drawLine(p, q, ink, 48);
+                sent += 1u;
+                float tm;
+                if (traceSlot(q - d * 3e-4, d, 6e-4, tm) >= 0) {
+                    gap = false;
+                    p = q;
+                    n = d;
+                } else {
+                    p = q;
+                    n = vec3(0.0, 0.0, 1.0);
+                    weight *= BOUNCE_FE;
+                }
+            }
+            continue;
+        }
+        // In the funnel: the wall by ray, or the back of the mask.
+        float wall;
+        bool at_wall = wallHit(p, d, 1.0, wall, sent);
+        float t_mask = d.z > 0.0 ? (zMask(p.xy + d.xy * ((-g.mask2.x - p.z) / d.z)) - p.z) / d.z : 1e9;
+        if (d.z > 0.0 && t_mask < wall) {
+            q = p + d * t_mask;
+            if (any(greaterThan(abs(q.xy), g.maps.xy))) return;
+            if (draw) drawLine(p, q, ink, 48);
+            sent += 1u;
+            float tm;
+            if (traceSlot(q - d * 3e-4, d, 6e-4, tm) >= 0) {
+                gap = true;
+                p = q;
+                n = d;
+            } else {
+                p = q;
+                n = vec3(0.0, 0.0, -1.0);
+                weight *= BOUNCE_FE;
+            }
+            continue;
+        }
+        if (!at_wall) return;
+        q = p + d * wall;
+        if (draw) drawLine(p, q, ink, 48);
+        // Off the wall, back towards the inside of the tube.
+        vec3 in_ = normalize(vec3(-q.xy, 0.15));
+        p = q + in_ * 2e-4;
+        n = in_;
+        weight *= BOUNCE_C;
+    }
+}
+
+// A point in a screen cell, on the phosphor and on the mask in front of it.
+vec2 cellPoint(uint cell, inout uint seed) {
+    vec2 c = vec2(cell % SCATTER_W, cell / SCATTER_W) + vec2(rand01(seed), rand01(seed));
+    return (c / vec2(SCATTER_W, SCATTER_H) * 2.0 - 1.0) * g.maps.xy;
+}
+
+// The share of the beam that strikes the mask for each electron that gets through.
+float maskStrikes() {
+    float open_ = 4.0 * g.mask.z * g.mask.w / (g.mask.x * g.mask.y);
+    return (1.0 - open_) / open_;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 0u) {
+        if (i >= uint(g.pass5.y)) return;
+        uint cell = uint(g.pass5.x) + i;
+        uint seed = pcg(cell * 7919u + uint(g.pass5.w) * 104729u);
+        uint sent = 0u;
+        for (uint k = 0u; k < PATHS; k++) {
+            vec2 at = cellPoint(cell, seed);
+            follow(vec3(at, zIn(at)), vec3(0.0, 0.0, -1.0), true, BOUNCE_AL, cell, seed, false, vec3(0.0), sent);
+            follow(vec3(at, zMask(at)), vec3(0.0, 0.0, -1.0), false, BOUNCE_FE * maskStrikes(), cell, seed, false, vec3(0.0), sent);
+        }
+        atomicAdd(rays[6], sent);
+        return;
+    }
+    if (pc.mode == 1u) {
+        if (i >= SCATTER_CELLS) return;
+        // Charge that landed in this cell, from its light.
+        uvec2 c = uvec2(i % SCATTER_W, i / SCATTER_W);
+        uvec2 a = c * uvec2(EM_W, EM_H) / uvec2(SCATTER_W, SCATTER_H), b = (c + 1u) * uvec2(EM_W, EM_H) / uvec2(SCATTER_W, SCATTER_H);
+        vec3 sum = vec3(0.0);
+        for (uint y = a.y; y < b.y; y++) {
+            for (uint x = a.x; x < b.x; x++) {
+                uint o = EM_OFF + (y * EM_W + x) * 3u;
+                sum += vec3(map_val[o], map_val[o + 1u], map_val[o + 2u]);
+            }
+        }
+        sum /= float((b.x - a.x) * (b.y - a.y));
+        scatter_now[i] = dot(sum / max(g.lm.xyz, vec3(1e-12)), vec3(1.0)) * g.frame.y;
+        return;
+    }
+    if (pc.mode == 2u) {
+        if (i >= HAZE_CELLS) return;
+        // Each landing cell gathers from every starting cell. All of them, every frame:
+        // refreshing them in turns makes the haze of a moving picture stagger.
+        float done = max(g.pass5.w, 1.0) * float(PATHS) * SCATTER_FIX, sum = 0.0;
+        for (uint src = 0u; src < SCATTER_CELLS; src++) sum += float(scatter_t[i * SCATTER_CELLS + src]) * scatter_now[src];
+        // Per starting cell's area, as the haze is read in resolve.comp.
+        float area = float(HAZE_W * HAZE_H) / float(SCATTER_CELLS);
+        scatter_now[SCATTER_CELLS + i] = sum / done * area;
+        return;
+    }
+    if (pc.mode == 4u) {
+        if (i >= HAZE_FINE_W * HAZE_FINE_H) return;
+        vec2 uv = (vec2(i % HAZE_FINE_W, i / HAZE_FINE_W) + 0.5) / vec2(HAZE_FINE_W, HAZE_FINE_H) * vec2(HAZE_W, HAZE_H) - 0.5;
+        ivec2 a = ivec2(floor(uv));
+        vec4 wx = spline(uv.x - float(a.x)), wy = spline(uv.y - float(a.y));
+        float sum = 0.0;
+        for (int y = 0; y < 4; y++) {
+            int yy = clamp(a.y + y - 1, 0, int(HAZE_H) - 1);
+            for (int x = 0; x < 4; x++) {
+                int xx = clamp(a.x + x - 1, 0, int(HAZE_W) - 1);
+                sum += wx[x] * wy[y] * scatter_now[SCATTER_CELLS + uint(yy) * HAZE_W + uint(xx)];
+            }
+        }
+        scatter_now[HAZE_FINE_OFF + i] = sum;
+        return;
+    }
+    // Live paths, starting where the picture is bright now.
+    if (i >= 288u) return;
+    uint seed = pcg(i * 6151u + uint(g.frame.z) * 2969u);
+    uint cell = uint(rand01(seed) * float(SCATTER_CELLS)) % SCATTER_CELLS;
+    float best = 0.0;
+    for (int k = 0; k < 8; k++) {
+        uint c = uint(rand01(seed) * float(SCATTER_CELLS)) % SCATTER_CELLS;
+        if (scatter_now[c] > best) { best = scatter_now[c]; cell = c; }
+    }
+    if (best <= 0.0) return;
+    vec2 at = cellPoint(cell, seed);
+    uint sent = 0u;
+    if ((i & 1u) == 0u) follow(vec3(at, zIn(at)), vec3(0.0, 0.0, -1.0), true, 1.0, 0xffffffffu, seed, true, vec3(70.0, 45.0, 0.0), sent);
+    else follow(vec3(at, zMask(at)), vec3(0.0, 0.0, -1.0), false, 1.0, 0xffffffffu, seed, true, vec3(0.0, 50.0, 70.0), sent);
+    atomicAdd(rays[6], sent);
+}

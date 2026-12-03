@@ -26,7 +26,7 @@ Any questions, feature request or whatever you wanna tell me? Reach me on discor
 
 (I can be rude but I usually reply fast, don't be intimidated I am just a very impatient person)
 
-Happy synthesising!
+Happy synthesizing!
 
 ## Pictures
 

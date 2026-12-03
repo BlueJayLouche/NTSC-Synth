@@ -5,7 +5,7 @@
 <p align="center">
   <a href="../../releases/latest"><b>Download for Windows</b></a>
   &nbsp;·&nbsp;
-  <a href="docs/MANUAL.md"><b>Manual</b></a>
+  <a href="docs/USER_MANUAL.md"><b>Manual</b></a>
   &nbsp;·&nbsp;
   <a href="BUILDING.md"><b>Build from source</b></a>
 </p>
